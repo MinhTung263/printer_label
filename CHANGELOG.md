@@ -1,5 +1,11 @@
 ## [2.5.5] - chưa phát hành pub.dev (dùng qua git master)
 
+* **iOS LAN: bill dài không còn bị cắt ngang ra ký tự rác.** Trước đây cả job có một hạn cố định (10s + 64KB/s), mà
+  máy in nhiệt chỉ nhận nhanh bằng tốc độ in ra giấy: bill ~500KB (đơn 67 món, ~84cm) chưa gửi xong đã bị coi là kẹt,
+  app huỷ socket giữa lệnh ảnh `GS v 0` → máy in ra rác rồi treo ~2 phút. Giờ gửi theo gói 16KB, chỉ báo
+  `PRINTER_STALLED` khi máy ngừng nhận hẳn 45s (máy in giả 6KB/s vẫn in đủ).
+* **iOS LAN: socket vừa nối mà chưa có job thì giữ 3s chờ job** thay vì nhả sau 0,25s, nên app nối trước rồi dựng ảnh
+  bill vẫn in trên chính socket đó, không mở–đóng–mở kết nối dồn dập trước mỗi lần in.
 * **`lastPaperStatus(deviceId)` (Android): trạng thái giấy máy in báo ở lần in gần nhất** (`PaperSensorState`: còn,
   gần hết, hết, mở nắp, không trả lời). Native vốn hỏi `DLE EOT 4` trước mỗi lần in, giờ ghi lại để app báo "sắp hết
   giấy" mà không hỏi thêm. **Máy in LAN chưa nhận kết nối sau ~15s báo `PRINTER_BUSY`** (phiếu chưa vào máy) thay
