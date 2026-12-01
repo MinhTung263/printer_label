@@ -94,14 +94,26 @@ public final class LANPrinterConnection {
     /// LAN tính thêm thời gian khứ hồi trên Wi-Fi đông. Máy không trả lời -> vẫn in.
     private let paperProbeTimeout: TimeInterval = 0.8
 
-    /// Lần gửi không xong trong (gốc + theo dung lượng) thì coi là kẹt — giữ khớp Android
-    /// (`LanSocketConnection` / `PrinterThermal.withStallWatchdog`).
-    private static let stallBaseSeconds: Double = 10
-    private static let stallMinBytesPerSecond: Double = 64_000
+    /// Gửi job theo từng gói [sendChunkBytes]; MỘT GÓI không xuống được TCP trong [chunkStallSeconds]
+    /// (máy in ngừng đọc hẳn: hết giấy, mở nắp, máy lỗi) mới coi là kẹt — giống Android
+    /// (`LanSocketConnection.writeFully`: gói nhỏ, 10s/gói).
+    ///
+    /// Trước đây canh giờ CẢ JOB theo dung lượng (10s + 64KB/s). Máy in nhiệt chỉ đọc nhanh bằng tốc
+    /// độ in ra giấy, nên bill dài (đơn 67 món ≈ 500KB lệnh ảnh, ~84cm giấy) chưa gửi xong đã bị coi
+    /// là kẹt: app huỷ socket giữa lệnh ảnh `GS v 0` -> máy in ra RÁC rồi treo ~2 phút (đo trên
+    /// Xprinter, 01/12). Canh theo gói thì máy còn nhận đều là gửi tiếp, bill dài bao nhiêu cũng được.
+    ///
+    /// 45s chứ không 10s như Android: `contentProcessed` của NWConnection chỉ báo khi bộ đệm gửi của
+    /// hệ thống (cỡ trăm KB) đã rút bớt nhiều, không phải ngay khi có chỗ cho gói sau. Máy in đọc
+    /// 12KB/s đo được ~10s mỗi gói, 6KB/s tới ~33s -> hạn ngắn cắt nhầm máy in chậm mà vẫn đang in.
+    private static let chunkStallSeconds: Double = 45
+    private static let sendChunkBytes = 16 * 1024
     /// Đánh số từng lần gửi để canh giờ và completion của NWConnection không cùng xử lý
     /// một lần gửi hai lần. Chỉ đọc / ghi trong `queue`.
     private var sendSeq = 0
     private var activeSendId: Int?
+    /// Số thứ tự gói đang chờ của lần gửi hiện tại: canh giờ của gói đã xong thì bỏ qua.
+    private var activeChunkSeq = 0
 
     // write queue
     private var writeQueue: [Job] = []
@@ -156,6 +168,11 @@ public final class LANPrinterConnection {
     /// Chờ một nhịp ngắn trước khi đóng: nếu có job kế tiếp (in liên tiếp nhiều đơn)
     /// thì tái dùng socket đang mở thay vì đóng/mở lại liên tục.
     private let idleCloseDelay: TimeInterval = 0.25
+    /// Socket vừa mở mà CHƯA có job nào: giữ lâu hơn để job đang chuẩn bị đi luôn trên socket này.
+    /// Dart nối trước (`connectLan`) rồi mới dựng/nhị phân hoá ảnh bill (bill dài mất vài trăm ms);
+    /// nhả sau 0,25s thì job tới phải mở socket MỚI ngay sau khi vừa đóng (đo 01/12: Xprinter, mở–
+    /// đóng–mở trong ~0,5s rồi lần gửi đó hỏng giữa chừng). Giữ thêm chỉ chặn thiết bị khác ≤ 3s.
+    private let firstJobGraceDelay: TimeInterval = 3
     private var idleCloseWork: DispatchWorkItem?
     /// Số byte đã gửi trên socket hiện tại — để ước lượng thời gian máy in cần đọc hết
     /// trước khi đóng hẳn socket (xem `scheduleIdleCloseIfNeeded`).
@@ -550,31 +567,14 @@ public final class LANPrinterConnection {
         bytesOnSocket += data.count
         print("[LANPrinterConnection] 📨 Sending \(data.count) bytes to \(ip) (lần \(job.attempts))...")
 
-        // Canh giờ lần gửi: trước đây `send` không có hạn — máy in nhận kết nối mà ngừng
-        // nhận dữ liệu thì lần gửi treo mãi, `isWriting` giữ nguyên nên MỌI lệnh in sau tới
-        // máy này xếp hàng chờ mãi (Dart hết hạn và báo "máy in bận" cho tới khi tắt app).
+        // Gửi theo gói, canh giờ TỪNG GÓI (xem [chunkStallSeconds]): máy in nhận kết nối mà ngừng
+        // nhận dữ liệu thì không treo mãi (trước kia `isWriting` giữ nguyên nên MỌI lệnh in sau tới
+        // máy này xếp hàng chờ mãi), mà máy in chậm vẫn nhận đều thì không bị cắt ngang bill dài.
         sendSeq += 1
         let sendId = sendSeq
         activeSendId = sendId
-        let budget = Self.stallBaseSeconds + Double(data.count) / Self.stallMinBytesPerSecond
-        queue.asyncAfter(deadline: .now() + budget) { [weak self] in
-            guard let self = self, self.activeSendId == sendId else { return }
-            self.activeSendId = nil
-            print("[LANPrinterConnection] ⏱️ Gửi \(data.count) bytes tới \(self.ip) kẹt quá \(Int(budget))s, huỷ kết nối")
-            self.isWriting = false
-            Self.markDirty(self.dirtyKey)
-            self.teardownConnection()
-            self.state = .failed
-            DispatchQueue.main.async {
-                job.completion?(false, SendError(kind: .stalled, underlying: nil))
-            }
-            if !self.writeQueue.isEmpty { self.connect() }
-        }
-
-        self.connection?.send(content: data, completion: .contentProcessed({ [weak self] error in
+        sendChunks(data, from: 0, on: connection, sendId: sendId, job: job) { [weak self] error in
             guard let self = self else { return }
-            // Đã bị canh giờ xử lý (huỷ kết nối làm lần gửi kết thúc kèm lỗi): bỏ qua.
-            guard self.activeSendId == sendId else { return }
             self.activeSendId = nil
             self.isWriting = false
             if let err = error {
@@ -633,6 +633,45 @@ public final class LANPrinterConnection {
                     DispatchQueue.main.async { confirming.completion?(true, nil) }
                     self.flushQueue()
                 }
+            }
+        }
+    }
+
+    /// Gửi [data] từ [offset] theo từng gói [sendChunkBytes] trên CÙNG socket [conn] (socket đổi giữa
+    /// chừng thì phần còn lại không được đi sang socket mới — máy in sẽ nhận nửa sau lệnh ảnh). Gói sau
+    /// chỉ gửi khi gói trước đã xuống TCP (`contentProcessed`), tức máy in vẫn đang đọc. Mỗi gói có
+    /// canh giờ riêng [chunkStallSeconds]: hết hạn thì huỷ socket, báo `.stalled` và KHÔNG gọi [done].
+    /// Còn lại gọi [done] đúng một lần: `nil` = đã đẩy hết xuống TCP, có lỗi = đứt giữa chừng.
+    /// Phải gọi từ trong self.queue (completion của NWConnection cũng chạy trên queue này).
+    private func sendChunks(_ data: Data, from offset: Int, on conn: NWConnection?, sendId: Int,
+                            job: Job, done: @escaping (Error?) -> Void) {
+        guard activeSendId == sendId else { return }
+        let end = min(offset + Self.sendChunkBytes, data.count)
+        activeChunkSeq += 1
+        let chunkSeq = activeChunkSeq
+        queue.asyncAfter(deadline: .now() + Self.chunkStallSeconds) { [weak self] in
+            guard let self = self, self.activeSendId == sendId, self.activeChunkSeq == chunkSeq else { return }
+            self.activeSendId = nil
+            print("[LANPrinterConnection] ⏱️ Máy in \(self.ip) không nhận thêm dữ liệu trong " +
+                  "\(Int(Self.chunkStallSeconds))s (đã gửi \(offset)/\(data.count) bytes), huỷ kết nối")
+            self.isWriting = false
+            Self.markDirty(self.dirtyKey)
+            self.teardownConnection()
+            self.state = .failed
+            DispatchQueue.main.async {
+                job.completion?(false, SendError(kind: .stalled, underlying: nil))
+            }
+            if !self.writeQueue.isEmpty { self.connect() }
+        }
+        // Socket chưa có (không lẽ xảy ra khi state == .connected): không gửi gì, canh giờ trên tự báo kẹt.
+        guard let conn = conn else { return }
+        conn.send(content: data.subdata(in: offset..<end), completion: .contentProcessed({ [weak self] error in
+            // Đã bị canh giờ xử lý (huỷ kết nối làm lần gửi kết thúc kèm lỗi): bỏ qua.
+            guard let self = self, self.activeSendId == sendId else { return }
+            if error == nil && end < data.count {
+                self.sendChunks(data, from: end, on: conn, sendId: sendId, job: job, done: done)
+            } else {
+                done(error)
             }
         }))
     }
@@ -848,7 +887,8 @@ public final class LANPrinterConnection {
             }))
         }
         idleCloseWork = work
-        queue.asyncAfter(deadline: .now() + idleCloseDelay, execute: work)
+        let delay = isFirstJobOnSocket ? firstJobGraceDelay : idleCloseDelay
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Sau FIN: đọc (bỏ) mọi thứ máy in gửi về cho tới khi máy in đóng phía nó — lúc đó
