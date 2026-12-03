@@ -3,6 +3,7 @@ import PrinterSDK
 import UIKit
 import CoreBluetooth
 import Network
+import NetworkExtension
 
 // MARK: - EmptyStreamHandler
 // Stub cho các EventChannel không có sự kiện trên iOS (vd: USB events)
@@ -89,8 +90,89 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
 
     // MARK: - Method Handler
 
+    /// Wi-Fi máy in đang nối tạm (xem "join_printer_wifi").
+    private var joinedPrinterSsid: String?
+
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+
+        // MARK: Nhận chữ trong ảnh (Vision) — đọc tờ self-test của máy in
+        case "recognize_text":
+            guard let args = call.arguments as? [String: Any],
+                  let path = args["path"] as? String
+            else {
+                result(nil)
+                return
+            }
+            TextRecognitionHelper.recognize(path: path) { text in result(text) }
+
+        // MARK: Wi-Fi (gợi ý chuyển đúng Wi-Fi của máy in)
+        // Đọc SSID cần entitlement "Access WiFi Information" + quyền vị trí; thiếu
+        // thì trả nil. iOS không cho app quét Wi-Fi xung quanh hay mở màn chọn Wi-Fi.
+        case "current_wifi":
+            if #available(iOS 14.0, *) {
+                NEHotspotNetwork.fetchCurrent { network in
+                    DispatchQueue.main.async {
+                        guard let network = network, !network.ssid.isEmpty else {
+                            result(nil)
+                            return
+                        }
+                        result(["ssid": network.ssid, "bssid": network.bssid])
+                    }
+                }
+            } else {
+                result(nil)
+            }
+        case "nearby_wifi":
+            result([String]())
+        case "open_wifi_settings":
+            result(false)
+        // Máy làm trạm in: iOS tự khoá màn hình rồi treo socket nền sau ~30 giây — giữ màn
+        // hình sáng khi trạm in đang bật (cắm nguồn, giữ app mở).
+        case "set_keep_screen_on":
+            let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
+            DispatchQueue.main.async {
+                UIApplication.shared.isIdleTimerDisabled = on
+                result(true)
+            }
+        // Nối TẠM Wi-Fi của máy in để in (cần entitlement "Hotspot Configuration";
+        // lần đầu iOS hỏi người dùng). joinOnce: rời app thì iOS tự bỏ mạng này.
+        case "join_printer_wifi":
+            guard let args = call.arguments as? [String: Any],
+                  let ssid = args["ssid"] as? String, !ssid.isEmpty else {
+                result(false)
+                return
+            }
+            let password = (args["password"] as? String) ?? ""
+            let config = password.isEmpty
+                ? NEHotspotConfiguration(ssid: ssid)
+                : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+            // stay: giữ máy ở Wi-Fi máy in (iOS lưu mạng, không tự bỏ khi rời app).
+            let stay = (args["stay"] as? Bool) ?? false
+            config.joinOnce = !stay
+            NEHotspotConfigurationManager.shared.apply(config) { error in
+                var ok = error == nil
+                if let e = error as NSError?,
+                   e.domain == NEHotspotConfigurationErrorDomain,
+                   e.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                    ok = true
+                }
+                if !ok { print("[PrinterWifi] Không nối được \(ssid): \(String(describing: error))") }
+                // Chờ iOS gán IP / định tuyến xong trước khi mở socket tới máy in.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (ok ? 1.5 : 0)) { result(ok) }
+            }
+            self.joinedPrinterSsid = stay ? nil : ssid
+        case "leave_printer_wifi":
+            guard let ssid = self.joinedPrinterSsid else {
+                result(true)
+                return
+            }
+            self.joinedPrinterSsid = nil
+            // Chờ máy in nhận hết dữ liệu (socket LAN gửi xong) rồi mới trả Wi-Fi.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                result(true)
+            }
 
         // MARK: BLE Scan
         case "scan_bt":
@@ -337,8 +419,13 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
             }
 
             // 2. Quét qua POS UDP Broadcast (XP0001FIND) cho Xprinter / POS Network Printers
+            // Quét UDP (XP0001FIND) trả kết quả MỘT LẦN ở cuối: chưa xong thì chưa được trả
+            // sớm, nếu không máy trả lời qua SDK sớm hơn làm quét kết thúc trước khi kết quả
+            // Xprinter về (đã gặp: máy Xprinter lệch dải không được sửa lúc bấm in).
+            var udpDone = false
             POSNetConfigHelper.scanUdpPrinters(timeout: scanTimeout - 0.2) { udpDevices in
                 queue.async {
+                    udpDone = true
                     for d in udpDevices {
                         let ip = d["ip"] as? String ?? ""
                         let mac = d["mac"] as? String ?? ""
@@ -352,7 +439,15 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
                 }
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + scanTimeout) {
+            // Trả sớm như Android: quét UDP đã xong, đã có máy trả lời, quét được >= 0,7s và
+            // 0,6s không có máy mới. Không có máy nào thì chờ đủ scanTimeout.
+            let startedAt = DispatchTime.now()
+            var answered = false
+            var lastCount = 0
+            var lastChangeAt = DispatchTime.now()
+            func finishScan() {
+                guard !answered else { return }
+                answered = true
                 queue.sync {
                     for device in devices {
                         if let mac = device["mac"] as? String, !mac.isEmpty,
@@ -363,6 +458,20 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
                     result(devices)
                 }
             }
+            func tick() {
+                guard !answered else { return }
+                let (count, udpFinished) = queue.sync { (devices.count, udpDone) }
+                let now = DispatchTime.now()
+                if count != lastCount { lastCount = count; lastChangeAt = now }
+                let elapsed = Double(now.uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1e9
+                let quietFor = Double(now.uptimeNanoseconds - lastChangeAt.uptimeNanoseconds) / 1e9
+                if (udpFinished && count > 0 && elapsed >= 0.7 && quietFor >= 0.6) || elapsed >= scanTimeout {
+                    finishScan()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { tick() }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { tick() }
 
         case "set_net_ip":
             let args = call.arguments as? [String: Any]
@@ -458,7 +567,9 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
         let queue = DispatchQueue(label: "com.printerlabel.netconfig.\(ip)")
         let host = NWEndpoint.Host(ip)
         let nwPort = NWEndpoint.Port(rawValue: port) ?? 9100
-        let connection = NWConnection(host: host, port: nwPort, using: .tcp)
+        let connection = NWConnection(
+            host: host, port: nwPort, using: LANPrinterConnection.lanTcpParameters(for: ip)
+        )
 
         var finished = false
         func finish(_ resultCode: Int?, _ sendOk: Bool) {
@@ -645,6 +756,7 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
             case .partiallySent: code = "PRINT_ERROR"
             case .paperEnd: code = "PRINTER_OUT_OF_PAPER"
             case .coverOpen: code = "PRINTER_COVER_OPEN"
+            case .stalled: code = "PRINTER_STALLED"
             default: code = "NO_CONNECTION"
             }
             return FlutterError(code: code, message: e.errorDescription, details: ["reason": e.kind.rawValue])

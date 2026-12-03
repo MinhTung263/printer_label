@@ -32,6 +32,9 @@ public final class LANPrinterConnection {
         case paperEnd
         /// Máy in báo đang mở nắp — job CHƯA được gửi.
         case coverOpen
+        /// Máy in nhận kết nối nhưng KHÔNG nhận dữ liệu quá hạn (hết giấy / mở nắp / máy đang
+        /// lỗi / bộ đệm đầy): đã huỷ kết nối để lệnh sau không xếp hàng chờ mãi.
+        case stalled
     }
 
     public struct SendError: LocalizedError {
@@ -51,6 +54,8 @@ public final class LANPrinterConnection {
                 return "Máy in hết giấy"
             case .coverOpen:
                 return "Máy in đang mở nắp"
+            case .stalled:
+                return "Máy in không nhận dữ liệu (hết giấy, mở nắp, máy in đang lỗi hoặc mạng quá yếu)"
             }
         }
     }
@@ -74,6 +79,8 @@ public final class LANPrinterConnection {
         /// Hỏi cảm biến giấy/nắp trước khi gửi (chỉ bật cho bill / phiếu bếp).
         var checkPaper: Bool = false
         var paperChecked: Bool = false
+        /// Số thứ tự lúc đẩy xuống TCP, để hẹn xác nhận RIÊNG từng job (xem `pendingConfirmJobs`).
+        var ticket: Int = 0
     }
 
     /// Trạng thái cảm biến giấy/nắp đọc được bằng `DLE EOT 2` + `DLE EOT 4`.
@@ -87,6 +94,27 @@ public final class LANPrinterConnection {
     /// LAN tính thêm thời gian khứ hồi trên Wi-Fi đông. Máy không trả lời -> vẫn in.
     private let paperProbeTimeout: TimeInterval = 0.8
 
+    /// Gửi job theo từng gói [sendChunkBytes]; MỘT GÓI không xuống được TCP trong [chunkStallSeconds]
+    /// (máy in ngừng đọc hẳn: hết giấy, mở nắp, máy lỗi) mới coi là kẹt — giống Android
+    /// (`LanSocketConnection.writeFully`: gói nhỏ, 10s/gói).
+    ///
+    /// Trước đây canh giờ CẢ JOB theo dung lượng (10s + 64KB/s). Máy in nhiệt chỉ đọc nhanh bằng tốc
+    /// độ in ra giấy, nên bill dài (đơn 67 món ≈ 500KB lệnh ảnh, ~84cm giấy) chưa gửi xong đã bị coi
+    /// là kẹt: app huỷ socket giữa lệnh ảnh `GS v 0` -> máy in ra RÁC rồi treo ~2 phút (đo trên
+    /// Xprinter, 01/12). Canh theo gói thì máy còn nhận đều là gửi tiếp, bill dài bao nhiêu cũng được.
+    ///
+    /// 45s chứ không 10s như Android: `contentProcessed` của NWConnection chỉ báo khi bộ đệm gửi của
+    /// hệ thống (cỡ trăm KB) đã rút bớt nhiều, không phải ngay khi có chỗ cho gói sau. Máy in đọc
+    /// 12KB/s đo được ~10s mỗi gói, 6KB/s tới ~33s -> hạn ngắn cắt nhầm máy in chậm mà vẫn đang in.
+    private static let chunkStallSeconds: Double = 45
+    private static let sendChunkBytes = 16 * 1024
+    /// Đánh số từng lần gửi để canh giờ và completion của NWConnection không cùng xử lý
+    /// một lần gửi hai lần. Chỉ đọc / ghi trong `queue`.
+    private var sendSeq = 0
+    private var activeSendId: Int?
+    /// Số thứ tự gói đang chờ của lần gửi hiện tại: canh giờ của gói đã xong thì bỏ qua.
+    private var activeChunkSeq = 0
+
     // write queue
     private var writeQueue: [Job] = []
     private var isWriting: Bool = false
@@ -95,9 +123,14 @@ public final class LANPrinterConnection {
     /// còn sót của lần in trước (xem `flushQueue`).
     private var isFirstJobOnSocket: Bool = true
 
-    /// Job đã đẩy xuống TCP và đang chờ xác nhận máy in không đóng kết nối.
-    /// Nếu máy in reset trong lúc chờ thì job này được coi là CHƯA in và đem retry.
-    private var pendingConfirmJob: Job?
+    /// Các job đã đẩy xuống TCP và đang chờ xác nhận máy in không đóng kết nối (theo thứ tự gửi).
+    /// Gửi dồn nhiều job thì NHIỀU job cùng chờ. Trước đây chỉ có MỘT ô (`pendingConfirmJob`) nên job
+    /// sau ghi đè job trước: completion của job trước không bao giờ được gọi (4 bill gửi dồn chỉ 1 bill
+    /// được báo xong, ba bill kia treo "đang in" tới khi hết hạn dù giấy đã ra) và nếu máy in reset thì
+    /// các job bị ghi đè cũng không được thử lại.
+    /// Nếu máy in reset trong lúc chờ thì TẤT CẢ được coi là CHƯA in và đem retry đúng thứ tự.
+    private var pendingConfirmJobs: [Job] = []
+    private var confirmSeq = 0
 
     /// Thời gian chờ sau khi đẩy xong dữ liệu để phát hiện máy in reset kết nối (do thiết
     /// bị khác đang giữ kênh in). Máy in từ chối gần như tức thì nên 400ms là đủ.
@@ -106,12 +139,22 @@ public final class LANPrinterConnection {
     // connection timeout — 6s (trước là 4s): Wi-Fi đông hay trễ vọt 1–2s, đủ để NWConnection
     // gửi lại SYN vài lần trong một lượt thử.
     private let connectionTimeout: TimeInterval = 6
+    /// Một lượt bắt tay tối đa ngần này rồi mở socket mới (xem `startConnectAttempt`).
+    private let connectAttemptTimeout: TimeInterval = 1.2
+    private var connectDeadline: DispatchTime = .now()
 
     // MARK: - Retry có giới hạn + backoff
     // TRƯỚC ĐÂY: send lỗi → đẩy data về đầu queue → connect() → lỗi nữa → lặp VÔ HẠN,
     // không giới hạn số lần, không giãn nhịp. Khi 2 điện thoại tranh socket 9100 thì cả
     // hai cùng rơi vào vòng này và liên tục đập vào máy in, càng làm nhau khó kết nối.
     private let maxAttempts = 4
+    /// Máy in BẬN (đang in cho điện thoại khác, từ chối socket này): thử nhiều lần hơn. Một bill chỉ in vài
+    /// giây, nên chờ thêm gần như chắc chắn tới lượt; bỏ cuộc sau ~3s khiến bill thứ 3-4 của cửa hàng đông
+    /// nhân viên báo lỗi dù máy in chỉ đang bận (đo trên bộ giả lập: ~9% bill lỗi dù mạng tốt). Khoảng
+    /// cách giữa các lần thử bị chặn trên (`maxBusyRetryDelay`) để không chờ thừa khi máy in đã rảnh.
+    /// Tổng thời gian tối đa ~15-20s, vẫn dưới hạn 60s của tầng Dart.
+    private let maxBusyAttempts = 12
+    private let maxBusyRetryDelay: TimeInterval = 1.5
     /// Hết giờ / không có đường tới máy in: tối đa 1 lần thử lại (mỗi lượt đã chờ cả
     /// `connectionTimeout`). Thử đủ `maxAttempts` như "máy in bận" làm bill bị treo ~30s.
     private let maxTimeoutRetries = 1
@@ -124,8 +167,31 @@ public final class LANPrinterConnection {
     // "tranh socket" thành "xếp hàng ngắn" — mô hình các POS nhiều thiết bị vẫn dùng.
     /// Chờ một nhịp ngắn trước khi đóng: nếu có job kế tiếp (in liên tiếp nhiều đơn)
     /// thì tái dùng socket đang mở thay vì đóng/mở lại liên tục.
-    private let idleCloseDelay: TimeInterval = 0.6
+    private let idleCloseDelay: TimeInterval = 0.25
+    /// Socket vừa mở mà CHƯA có job nào: giữ lâu hơn để job đang chuẩn bị đi luôn trên socket này.
+    /// Dart nối trước (`connectLan`) rồi mới dựng/nhị phân hoá ảnh bill (bill dài mất vài trăm ms);
+    /// nhả sau 0,25s thì job tới phải mở socket MỚI ngay sau khi vừa đóng (đo 01/12: Xprinter, mở–
+    /// đóng–mở trong ~0,5s rồi lần gửi đó hỏng giữa chừng). Giữ thêm chỉ chặn thiết bị khác ≤ 3s.
+    private let firstJobGraceDelay: TimeInterval = 3
     private var idleCloseWork: DispatchWorkItem?
+    /// Số byte đã gửi trên socket hiện tại — để ước lượng thời gian máy in cần đọc hết
+    /// trước khi đóng hẳn socket (xem `scheduleIdleCloseIfNeeded`).
+    private var bytesOnSocket = 0
+
+    /// Máy in có lần gửi bị đứt giữa chừng (bộ đệm máy có thể còn dở lệnh ảnh): dùng sổ LƯU BỀN
+    /// [PrintDirtyStore] (sống sót cả khi app bị kill) dùng chung mọi kết nối (manager có thể tạo
+    /// kết nối mới cho cùng IP).
+    /// Khoá trong sổ [PrintDirtyStore]: IP máy in (cổng 9100 như thực tế); cổng khác thì kèm cổng.
+    private var dirtyKey: String { port == 9100 ? ip : "\(ip):\(port)" }
+
+    private static func markDirty(_ key: String) {
+        PrintDirtyStore.mark(key)
+    }
+    /// Chờ máy in đọc hết dữ liệu và tự đóng phía nó sau FIN: tối thiểu / tốc độ đọc tối
+    /// thiểu giả định / tối đa.
+    private static let drainBaseSeconds: TimeInterval = 3
+    private static let drainMinBytesPerSecond: Double = 16_000
+    private static let drainMaxSeconds: TimeInterval = 30
     /// true = tự đóng socket khi in xong. Tắt đi nếu muốn giữ kết nối độc quyền.
     public var releaseSocketWhenIdle: Bool = true
 
@@ -160,7 +226,7 @@ public final class LANPrinterConnection {
         // phóng trước khi khối async (weak self) chạy. Caller đang chờ vẫn phải nhận kết quả.
         let pendingConnects = connectCompletions
         var pendingJobs = writeQueue
-        if let unconfirmed = pendingConfirmJob { pendingJobs.insert(unconfirmed, at: 0) }
+        pendingJobs.insert(contentsOf: pendingConfirmJobs, at: 0)
         if !pendingConnects.isEmpty || !pendingJobs.isEmpty {
             DispatchQueue.main.async {
                 for c in pendingConnects { c(false) }
@@ -172,6 +238,28 @@ public final class LANPrinterConnection {
     }
 
     // MARK: - Connect / Disconnect
+    /// TCP tới máy in trong mạng nội bộ: IP nội bộ (10.x, 172.16-31.x, 192.168.x,
+    /// 169.254.x) thì cấm đi qua 4G. Khi Wi-Fi của quán không có internet, iOS có
+    /// thể ưu tiên 4G và gửi nhầm lệnh in ra mạng di động (không bao giờ tới máy
+    /// in). Không ép hẳn `.wifi` để iPad cắm mạng dây (Ethernet) vẫn in được.
+    static func lanTcpParameters(for ip: String) -> NWParameters {
+        let params = NWParameters.tcp
+        if isPrivateIPv4(ip) {
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
+        return params
+    }
+
+    static func isPrivateIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _), (192, 168), (169, 254): return true
+        case (172, let b) where (16...31).contains(b): return true
+        default: return false
+        }
+    }
+
     public func connect() {
         connect(completion: nil)
     }
@@ -196,69 +284,94 @@ public final class LANPrinterConnection {
             self.lastConnectError = nil
             print("[LANPrinterConnection] 🔗 Connecting to \(self.ip):\(self.port)...")
 
-            let host = NWEndpoint.Host(self.ip)
-            let nwPort = NWEndpoint.Port(rawValue: self.port) ?? .init(integerLiteral: 9100)
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
+            self.connectDeadline = .now() + self.connectionTimeout
+            self.startConnectAttempt()
+        }
+    }
 
-            let connection = NWConnection(host: host, port: nwPort, using: params)
-            self.connection = connection
+    /// Một lượt bắt tay TCP. Máy in vừa khởi động lại mạng (VD vừa đặt IP mới) hay bỏ qua
+    /// gói SYN đầu; TCP tự gửi lại SYN theo nhịp giãn dần (1s, 2s, 4s...) nên một kết nối
+    /// có thể chờ hết cả [connectionTimeout] dù máy đã sẵn sàng từ giây thứ 3 (đo được:
+    /// Gprinter vừa đổi IP mất 6s, lần nối kế tiếp được ngay). Chia thành các lượt ngắn
+    /// [connectAttemptTimeout], mỗi lượt một socket mới (SYN đi ngay), trong tổng hạn cũ.
+    /// Socket chưa bắt tay xong thì chưa có byte nào tới máy in nên bỏ đi không ảnh hưởng.
+    /// Phải gọi từ trong self.queue.
+    private func startConnectAttempt() {
+        let host = NWEndpoint.Host(self.ip)
+        let nwPort = NWEndpoint.Port(rawValue: self.port) ?? .init(integerLiteral: 9100)
+        let params = LANPrinterConnection.lanTcpParameters(for: self.ip)
+        params.allowLocalEndpointReuse = true
 
-            connection.stateUpdateHandler = { [weak self] newState in
-                guard let self = self else { return }
-                // Bỏ qua callback của socket đã bị thay thế — tránh một socket cũ
-                // đang tắt ghi đè state của socket mới vừa mở.
-                guard connection === self.connection else { return }
-                switch newState {
-                case .ready:
-                    self.state = .connected
-                    // Socket mới → job kế tiếp phải chèn `ESC @` để xóa bộ đệm còn sót.
-                    self.isFirstJobOnSocket = true
-                    print("[LANPrinterConnection] ✅ Connected to \(self.ip)")
-                    self.onConnected?()
-                    self.fireConnectCompletions(true)
-                    self.flushQueue()
-                case .failed(let error):
-                    self.handleConnectFailure(error)
-                case .waiting(let error):
-                    // NWConnection "chờ" = không kết nối được ngay (bị từ chối vì thiết bị khác
-                    // đang giữ máy in, hoặc không có đường mạng) và sẽ tự đợi mạng đổi. Trước
-                    // đây bỏ qua trạng thái này nên lần nào cũng chờ hết connectionTimeout mới
-                    // retry. Xử lý như lỗi để retry/backoff của ta quyết định ngay.
-                    guard self.state == .connecting else { break }
-                    print("[LANPrinterConnection] ⏳ \(self.ip) chưa kết nối được (\(error)), xử lý như lỗi")
-                    self.handleConnectFailure(error)
-                case .cancelled:
-                    self.state = .disconnected
-                    print("[LANPrinterConnection] ⏹️ Disconnected from \(self.ip)")
-                    self.onDisconnected?(nil)
-                    self.connection = nil
-                    self.fireConnectCompletions(false)
-                    // Socket đóng do rảnh là bình thường; chỉ báo lỗi khi còn job dở.
-                    self.scheduleRetryOrFail(error: nil)
-                default:
-                    break
-                }
-            }
+        let connection = NWConnection(host: host, port: nwPort, using: params)
+        self.connection = connection
 
-            connection.start(queue: self.queue)
-
-            // implement a simple connect timeout
-            self.queue.asyncAfter(deadline: .now() + self.connectionTimeout) { [weak self] in
-                guard let self = self else { return }
-                guard connection === self.connection, self.state == .connecting else { return }
-                print("[LANPrinterConnection] ⏱️ Connection timeout to \(self.ip)")
-                let timeoutError = NSError(
-                    domain: "LANPrinterConnection", code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: "Connection timeout"]
-                )
-                self.state = .failed
-                self.lastConnectError = timeoutError
-                self.onDisconnected?(timeoutError)
-                self.teardownConnection()
+        connection.stateUpdateHandler = { [weak self] newState in
+            guard let self = self else { return }
+            // Bỏ qua callback của socket đã bị thay thế — tránh một socket cũ
+            // đang tắt ghi đè state của socket mới vừa mở.
+            guard connection === self.connection else { return }
+            switch newState {
+            case .ready:
+                self.state = .connected
+                // Socket mới → job kế tiếp phải chèn `ESC @` để xóa bộ đệm còn sót.
+                self.isFirstJobOnSocket = true
+                self.bytesOnSocket = 0
+                print("[LANPrinterConnection] ✅ Connected to \(self.ip)")
+                self.onConnected?()
+                self.fireConnectCompletions(true)
+                self.flushQueue()
+            case .failed(let error):
+                self.handleConnectFailure(error)
+            case .waiting(let error):
+                // NWConnection "chờ" = không kết nối được ngay (bị từ chối vì thiết bị khác
+                // đang giữ máy in, hoặc không có đường mạng) và sẽ tự đợi mạng đổi. Trước
+                // đây bỏ qua trạng thái này nên lần nào cũng chờ hết connectionTimeout mới
+                // retry. Xử lý như lỗi để retry/backoff của ta quyết định ngay.
+                guard self.state == .connecting else { break }
+                print("[LANPrinterConnection] ⏳ \(self.ip) chưa kết nối được (\(error)), xử lý như lỗi")
+                self.handleConnectFailure(error)
+            case .cancelled:
+                self.state = .disconnected
+                print("[LANPrinterConnection] ⏹️ Disconnected from \(self.ip)")
+                self.onDisconnected?(nil)
+                self.connection = nil
                 self.fireConnectCompletions(false)
-                self.scheduleRetryOrFail(error: timeoutError)
+                // Socket đóng do rảnh là bình thường; chỉ báo lỗi khi còn job dở.
+                self.scheduleRetryOrFail(error: nil)
+            default:
+                break
             }
+        }
+
+        connection.start(queue: self.queue)
+
+        let remaining = max(0.1, connectDeadline.uptimeNanoseconds > DispatchTime.now().uptimeNanoseconds
+            ? Double(connectDeadline.uptimeNanoseconds - DispatchTime.now().uptimeNanoseconds) / 1e9
+            : 0)
+        let wait = min(connectAttemptTimeout, remaining)
+        self.queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self = self else { return }
+            guard connection === self.connection, self.state == .connecting else { return }
+            // Còn thời gian: bỏ socket đang chờ SYN, mở socket mới.
+            if DispatchTime.now() + 0.3 < self.connectDeadline {
+                print("[LANPrinterConnection] 🔁 \(self.ip) chưa trả lời bắt tay, mở lại kết nối")
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                self.connection = nil
+                self.startConnectAttempt()
+                return
+            }
+            print("[LANPrinterConnection] ⏱️ Connection timeout to \(self.ip)")
+            let timeoutError = NSError(
+                domain: "LANPrinterConnection", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Connection timeout"]
+            )
+            self.state = .failed
+            self.lastConnectError = timeoutError
+            self.onDisconnected?(timeoutError)
+            self.teardownConnection()
+            self.fireConnectCompletions(false)
+            self.scheduleRetryOrFail(error: timeoutError)
         }
     }
 
@@ -273,10 +386,12 @@ public final class LANPrinterConnection {
         // Job vừa đẩy xuống TCP nhưng máy in ĐÓNG NGAY → nó chưa được in (thiết
         // bị khác đang giữ kênh in). Đưa lại đầu hàng đợi để retry theo backoff,
         // thay vì báo thành công giả và mất job im lặng.
-        if let unconfirmed = self.pendingConfirmJob {
-            self.pendingConfirmJob = nil
-            self.writeQueue.insert(unconfirmed, at: 0)
-            print("[LANPrinterConnection] ↩️ Máy in \(self.ip) đóng ngay sau khi nhận — job chưa in, sẽ thử lại")
+        // Kết nối chết khi đang gửi / vừa gửi xong: máy in có thể còn dở một lệnh ảnh.
+        if !self.pendingConfirmJobs.isEmpty || self.isWriting { Self.markDirty(self.dirtyKey) }
+        if !self.pendingConfirmJobs.isEmpty {
+            self.writeQueue.insert(contentsOf: self.pendingConfirmJobs, at: 0)
+            print("[LANPrinterConnection] ↩️ Máy in \(self.ip) đóng ngay sau khi nhận — \(self.pendingConfirmJobs.count) job chưa in, sẽ thử lại")
+            self.pendingConfirmJobs.removeAll()
         }
         let hasPendingWork = !self.writeQueue.isEmpty || self.isWriting
         if hasPendingWork {
@@ -315,15 +430,16 @@ public final class LANPrinterConnection {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.cancelIdleClose()
+            if !self.pendingConfirmJobs.isEmpty || self.isWriting { Self.markDirty(self.dirtyKey) }
             self.teardownConnection()
             self.state = .disconnected
             // Đang connect dở mà bị ngắt -> timeout không còn fire (connection đã nil),
             // phải trả kết quả cho caller đang chờ, nếu không connectLan treo vĩnh viễn.
             self.fireConnectCompletions(false)
             // Job chưa gửi bị hủy theo yêu cầu người dùng → trả lỗi cho caller đang chờ.
-            if let unconfirmed = self.pendingConfirmJob {
-                self.pendingConfirmJob = nil
-                self.writeQueue.insert(unconfirmed, at: 0)
+            if !self.pendingConfirmJobs.isEmpty {
+                self.writeQueue.insert(contentsOf: self.pendingConfirmJobs, at: 0)
+                self.pendingConfirmJobs.removeAll()
             }
             let dropped = self.writeQueue
             self.writeQueue.removeAll()
@@ -413,22 +529,57 @@ public final class LANPrinterConnection {
         // đệm đã sạch. Đúng triệu chứng "lần đầu kết nối lại in linh tinh, sau đó in bình
         // thường". `ESC @` hủy mọi lệnh dở và đưa máy in về trạng thái mặc định.
         let data: Data
+        //
+        // NHƯNG máy đang dở lệnh ảnh thì `ESC @` cũng bị nuốt làm dữ liệu ảnh (đã gặp: máy
+        // đóng kết nối giữa bill, native gửi lại cả bill -> nửa bill + rác). Lần gửi trước tới
+        // máy này đứt giữa chừng ([markDirty]) thì lấp trước bằng 0x00 đủ cho mọi dải ảnh
+        // còn thiếu (128 dòng × 80 byte) rồi mới `ESC @`; 0x00 thừa là lệnh rỗng, máy bỏ qua.
+        // Xả theo SỔ BỀN (sống sót cả khi app bị kill), nhưng CHỈ ở job đầu trên một socket mới: cùng một
+        // luồng TCP thì byte của job trước luôn tới máy in trước byte của job sau, nên job sau không cần xả
+        // (xả thừa mỗi job gửi dồn tốn thêm 16KB và chen một `ESC @` giữa các bill).
+        //
+        // Với lệnh ESC/POS (bắt đầu bằng `ESC @` như plugin dựng) thì xả LUÔN ở job đầu trên socket mới,
+        // không phụ thuộc điện thoại này có biết máy in còn dở hay không: sổ "in dở" nằm trên TỪNG điện
+        // thoại, mà cửa hàng đông nhân viên thì điện thoại khác có thể vừa để máy in dở dang một lệnh ảnh
+        // (rớt Wi-Fi, bị kill...). Chỉ điện thoại bị đứt biết cờ; điện thoại in kế tiếp không biết thì
+        // bill ra rác (đo trên bộ giả lập nhiều thiết bị). 0x00 là lệnh rỗng nên máy sạch bỏ qua. Lệnh
+        // khác (tem TSPL) vẫn chỉ xả khi chính điện thoại này biết là dở.
+        let isEscPos = job.data.starts(with: [0x1B, 0x40])
+        let needFlush = isFirstJobOnSocket && (isEscPos || PrintDirtyStore.isDirty(dirtyKey))
         if isFirstJobOnSocket {
             isFirstJobOnSocket = false
-            var prefixed = Data([0x1B, 0x40]) // ESC @
+            var prefixed = Data()
+            if needFlush {
+                prefixed.append(Data(count: PrintDirtyStore.flushZeros))
+                print("[LANPrinterConnection] 🧽 Xả bộ đệm máy in \(ip) trước job đầu trên socket mới")
+            }
+            prefixed.append(contentsOf: [0x1B, 0x40]) // ESC @
             prefixed.append(job.data)
             data = prefixed
             print("[LANPrinterConnection] 🧹 Thêm ESC @ đầu job để xóa bộ đệm còn sót của \(ip)")
         } else {
             data = job.data
         }
+        // Ghi sổ "đang in dở" TRƯỚC byte đầu (một lần cho cả job, ghi đĩa ngay): app bị kill /
+        // crash giữa chừng thì lần in sau vẫn biết mà xả. Chỉ xoá khi máy in đã nhận job
+        // (xem xác nhận bên dưới); mọi lỗi / gián đoạn ở giữa đều để lại cờ.
+        if job.data.count >= PrintDirtyStore.armThresholdBytes { Self.markDirty(dirtyKey) }
+        bytesOnSocket += data.count
         print("[LANPrinterConnection] 📨 Sending \(data.count) bytes to \(ip) (lần \(job.attempts))...")
 
-        self.connection?.send(content: data, completion: .contentProcessed({ [weak self] error in
+        // Gửi theo gói, canh giờ TỪNG GÓI (xem [chunkStallSeconds]): máy in nhận kết nối mà ngừng
+        // nhận dữ liệu thì không treo mãi (trước kia `isWriting` giữ nguyên nên MỌI lệnh in sau tới
+        // máy này xếp hàng chờ mãi), mà máy in chậm vẫn nhận đều thì không bị cắt ngang bill dài.
+        sendSeq += 1
+        let sendId = sendSeq
+        activeSendId = sendId
+        sendChunks(data, from: 0, on: connection, sendId: sendId, job: job) { [weak self] error in
             guard let self = self else { return }
+            self.activeSendId = nil
             self.isWriting = false
             if let err = error {
                 print("[LANPrinterConnection] ❌ Send error: \(err)")
+                Self.markDirty(self.dirtyKey)
                 self.teardownConnection()
                 self.state = .failed
                 self.onDisconnected?(err)
@@ -456,16 +607,71 @@ public final class LANPrinterConnection {
                 // coi như job CHƯA vào được máy in và cho retry (backoff sẽ đợi thiết bị kia
                 // in xong). Còn kết nối vẫn sống thì mới coi là gửi thành công.
                 print("[LANPrinterConnection] 📦 Đã đẩy xong xuống TCP, chờ xác nhận máy in nhận...")
-                self.pendingConfirmJob = job
+                var waiting = job
+                self.confirmSeq += 1
+                waiting.ticket = self.confirmSeq
+                self.pendingConfirmJobs.append(waiting)
+                let ticket = waiting.ticket
                 self.queue.asyncAfter(deadline: .now() + self.acceptConfirmDelay) { [weak self] in
                     guard let self = self else { return }
-                    guard let confirming = self.pendingConfirmJob else { return } // đã bị .failed xử lý
-                    self.pendingConfirmJob = nil
-                    guard self.state == .connected else { return }
+                    // Đã bị `.failed` / disconnect xử lý (đưa lại hàng đợi) thì không còn trong danh sách.
+                    guard let idx = self.pendingConfirmJobs.firstIndex(where: { $0.ticket == ticket }) else { return }
+                    let confirming = self.pendingConfirmJobs.remove(at: idx)
+                    guard self.state == .connected else {
+                        // Job còn trong danh sách mà socket không còn `connected` thì socket đã được NHẢ CÓ CHỦ ĐÍCH
+                        // (đóng êm sau khi gửi hết). Mất kết nối thật đã đi qua `.failed` / `disconnect()`, các
+                        // job chờ đã được đưa lại hàng đợi nên không còn ở đây. Báo xong, KHÔNG gửi lại (in trùng).
+                        DispatchQueue.main.async { confirming.completion?(true, nil) }
+                        return
+                    }
+                    // KHÔNG xoá sổ "in dở" ở đây: `contentProcessed` + 0.4s chỉ nghĩa là dữ liệu đã xuống
+                    // TCP của iOS và kết nối chưa bị reset, chưa phải máy in đã nhận HẾT (đơn dài còn hàng
+                    // chục KB trong bộ đệm gửi; máy in ngừng đọc vì hết giấy thì phần đuôi nằm đó mãi).
+                    // Sổ chỉ được xoá khi máy in tự đóng kết nối sau FIN, tức đã đọc hết (xem
+                    // `scheduleIdleCloseIfNeeded`).
                     print("[LANPrinterConnection] ✅ Máy in \(self.ip) đã nhận job")
                     DispatchQueue.main.async { confirming.completion?(true, nil) }
                     self.flushQueue()
                 }
+            }
+        }
+    }
+
+    /// Gửi [data] từ [offset] theo từng gói [sendChunkBytes] trên CÙNG socket [conn] (socket đổi giữa
+    /// chừng thì phần còn lại không được đi sang socket mới — máy in sẽ nhận nửa sau lệnh ảnh). Gói sau
+    /// chỉ gửi khi gói trước đã xuống TCP (`contentProcessed`), tức máy in vẫn đang đọc. Mỗi gói có
+    /// canh giờ riêng [chunkStallSeconds]: hết hạn thì huỷ socket, báo `.stalled` và KHÔNG gọi [done].
+    /// Còn lại gọi [done] đúng một lần: `nil` = đã đẩy hết xuống TCP, có lỗi = đứt giữa chừng.
+    /// Phải gọi từ trong self.queue (completion của NWConnection cũng chạy trên queue này).
+    private func sendChunks(_ data: Data, from offset: Int, on conn: NWConnection?, sendId: Int,
+                            job: Job, done: @escaping (Error?) -> Void) {
+        guard activeSendId == sendId else { return }
+        let end = min(offset + Self.sendChunkBytes, data.count)
+        activeChunkSeq += 1
+        let chunkSeq = activeChunkSeq
+        queue.asyncAfter(deadline: .now() + Self.chunkStallSeconds) { [weak self] in
+            guard let self = self, self.activeSendId == sendId, self.activeChunkSeq == chunkSeq else { return }
+            self.activeSendId = nil
+            print("[LANPrinterConnection] ⏱️ Máy in \(self.ip) không nhận thêm dữ liệu trong " +
+                  "\(Int(Self.chunkStallSeconds))s (đã gửi \(offset)/\(data.count) bytes), huỷ kết nối")
+            self.isWriting = false
+            Self.markDirty(self.dirtyKey)
+            self.teardownConnection()
+            self.state = .failed
+            DispatchQueue.main.async {
+                job.completion?(false, SendError(kind: .stalled, underlying: nil))
+            }
+            if !self.writeQueue.isEmpty { self.connect() }
+        }
+        // Socket chưa có (không lẽ xảy ra khi state == .connected): không gửi gì, canh giờ trên tự báo kẹt.
+        guard let conn = conn else { return }
+        conn.send(content: data.subdata(in: offset..<end), completion: .contentProcessed({ [weak self] error in
+            // Đã bị canh giờ xử lý (huỷ kết nối làm lần gửi kết thúc kèm lỗi): bỏ qua.
+            guard let self = self, self.activeSendId == sendId else { return }
+            if error == nil && end < data.count {
+                self.sendChunks(data, from: end, on: conn, sendId: sendId, job: job, done: done)
+            } else {
+                done(error)
             }
         }))
     }
@@ -535,7 +741,8 @@ public final class LANPrinterConnection {
         let attempts = writeQueue[0].attempts
 
         let noMoreRetries = (kind == .timeout || kind == .unreachable) && attempts >= maxTimeoutRetries
-        guard attempts < maxAttempts, !noMoreRetries else {
+        let attemptLimit = kind == .busy ? maxBusyAttempts : maxAttempts
+        guard attempts < attemptLimit, !noMoreRetries else {
             // Không tới được máy in (timeout / unreachable) -> các job còn lại cùng IP chắc
             // chắn cũng hỏng: báo lỗi CẢ hàng đợi ngay. Trước đây mỗi job tự chờ timeout
             // lại từ đầu (~12s/job), in N tem tới IP đã chết thì treo N x 12s không báo gì.
@@ -555,9 +762,15 @@ public final class LANPrinterConnection {
         }
 
         // Backoff tăng dần theo số lần đã thử — nhường socket cho thiết bị đang in.
-        let delay = retryBaseDelay * pow(2.0, Double(max(0, attempts - 1)))
+        // Cộng ngẫu nhiên 0–35%: nhiều thiết bị cùng thấy máy in bận không thử lại ĐÚNG cùng lúc.
+        // Máy in bận: giãn dần nhưng chặn trên, và ngẫu nhiên rộng hơn (0.7-1.4) để nhiều điện thoại cùng bị
+        // từ chối không thử lại đồng loạt rồi lại va nhau. Lỗi khác giữ cách cũ.
+        let raw = retryBaseDelay * pow(2.0, Double(max(0, attempts - 1)))
+        let delay = kind == .busy
+            ? min(raw, maxBusyRetryDelay) * Double.random(in: 0.7...1.4)
+            : raw * Double.random(in: 1.0...1.35)
         writeQueue[0].attempts = attempts + 1
-        print("[LANPrinterConnection] 🔄 Thử lại \(ip) sau \(String(format: "%.1f", delay))s (lần \(attempts + 1)/\(maxAttempts), \(kind.rawValue))")
+        print("[LANPrinterConnection] 🔄 Thử lại \(ip) sau \(String(format: "%.1f", delay))s (lần \(attempts + 1)/\(attemptLimit), \(kind.rawValue))")
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, !self.writeQueue.isEmpty else { return }
             guard self.state != .connected, self.state != .connecting else { return }
@@ -604,8 +817,11 @@ public final class LANPrinterConnection {
         idleCloseWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            guard self.writeQueue.isEmpty, !self.isWriting, self.state == .connected,
-                  let closing = self.connection else { return }
+            // Còn job đang chờ xác nhận thì CHƯA nhả: nhả lúc này làm socket đóng trước khi job được xác nhận
+            // (xác nhận xong sẽ gọi `flushQueue` -> hẹn nhả lại). Thiếu điều kiện này thì `idleCloseDelay`
+            // phải luôn lớn hơn `acceptConfirmDelay`, nếu không job bị gửi lại và in trùng.
+            guard self.writeQueue.isEmpty, !self.isWriting, self.pendingConfirmJobs.isEmpty,
+                  self.state == .connected, let closing = self.connection else { return }
             print("[LANPrinterConnection] 💤 Nhả socket \(self.ip) để thiết bị khác dùng")
             // Đóng NHẸ NHÀNG, KHÔNG dùng cancel(). `contentProcessed` chỉ báo dữ liệu đã
             // được đẩy xuống tầng TCP, KHÔNG phải máy in đã nhận/in xong. Với đơn dài
@@ -622,17 +838,74 @@ public final class LANPrinterConnection {
             // lúc chờ FIN sẽ mở socket MỚI. Trước đây khi FIN xong lại teardown
             // `self.connection` — tức socket MỚI đang connecting — mà không fire completion,
             // timeout cũng bỏ qua (connection đã nil) -> connectLan treo vĩnh viễn.
+            //
+            // KHÔNG cancel() ngay khi FIN "contentProcessed": callback đó chỉ báo FIN đã xếp
+            // vào buffer gửi, trong buffer có thể còn hàng chục KB máy in chưa đọc (máy in
+            // chậm). cancel() lúc đó huỷ luôn phần chưa gửi -> máy in nhận lệnh ảnh `GS v 0`
+            // dở dang rồi in phần sau thành KÝ TỰ RÁC (đo được: 48240/98102 byte tới máy,
+            // socket sống đúng ~1s = 0.4s xác nhận + 0.6s chờ nhả). Chờ máy in đọc hết và tự
+            // đóng phía nó (receive báo isComplete / lỗi), có hạn theo dung lượng đã gửi.
+            let budget = min(Self.drainMaxSeconds,
+                             Self.drainBaseSeconds + Double(self.bytesOnSocket) / Self.drainMinBytesPerSecond)
             self.state = .disconnected
             self.connection = nil
-            closing.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                         completion: .contentProcessed({ _ in
-                // FIN đã đi; giờ mới thực sự dọn socket.
+            self.receiveOutstanding = false
+            var closed = false
+            // [drained] true = máy in tự đóng phía nó sau FIN, tức đã đọc HẾT mọi byte đã gửi: lúc đó
+            // mới xoá sổ "in dở". Hết hạn chờ / lỗi (máy ngừng đọc vì hết giấy, rớt mạng...) thì phần
+            // đuôi lệnh ảnh có thể chưa tới máy -> GIỮ cờ để lần in sau xả trước.
+            let finish: (Bool) -> Void = { [weak self] drained in
+                guard !closed else { return }
+                closed = true
                 closing.stateUpdateHandler = nil
                 closing.cancel()
+                guard let self = self else { return }
+                self.queue.async {
+                    if drained {
+                        // Đang có job khác chạy trên socket mới thì sổ giờ thuộc về job đó (đã tự ghi sổ
+                        // lúc bắt đầu): không xoá của nó.
+                        if self.writeQueue.isEmpty, !self.isWriting, self.pendingConfirmJobs.isEmpty {
+                            PrintDirtyStore.clear(self.dirtyKey)
+                        }
+                    } else {
+                        Self.markDirty(self.dirtyKey)
+                    }
+                }
+            }
+            closing.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                         completion: .contentProcessed({ [weak self] error in
+                guard let self = self, error == nil else {
+                    closing.stateUpdateHandler = nil
+                    closing.cancel()
+                    Self.markDirty(self?.dirtyKey ?? "")
+                    return
+                }
+                self.queue.async {
+                    Self.drainUntilPeerCloses(closing, finish: finish, queue: self.queue)
+                    self.queue.asyncAfter(deadline: .now() + budget) { finish(false) }
+                }
             }))
         }
         idleCloseWork = work
-        queue.asyncAfter(deadline: .now() + idleCloseDelay, execute: work)
+        let delay = isFirstJobOnSocket ? firstJobGraceDelay : idleCloseDelay
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Sau FIN: đọc (bỏ) mọi thứ máy in gửi về cho tới khi máy in đóng phía nó — lúc đó
+    /// máy đã đọc hết dữ liệu — rồi gọi [finish]. Chạy trên queue của connection.
+    private static func drainUntilPeerCloses(_ conn: NWConnection,
+                                             finish: @escaping (Bool) -> Void,
+                                             queue: DispatchQueue) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { _, _, isComplete, error in
+            queue.async {
+                if isComplete || error != nil {
+                    // isComplete không lỗi = máy in đóng bình thường sau khi đọc hết; có lỗi (RST...) = đứt.
+                    finish(error == nil)
+                } else {
+                    drainUntilPeerCloses(conn, finish: finish, queue: queue)
+                }
+            }
+        }
     }
 
     private func cancelIdleClose() {

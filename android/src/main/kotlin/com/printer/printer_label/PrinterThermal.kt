@@ -5,6 +5,9 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import net.posprinter.IDeviceConnection
@@ -33,7 +36,7 @@ class PrinterThermal {
         // máy (nhiều chunk/nhiều job vào chung 1 connection) để byte không chèn vào
         // nhau gây in ra ký tự rác. Nhờ vậy in cùng lúc 2 máy không phải đợi nhau.
         @JvmStatic
-        val sendLocks = java.util.concurrent.ConcurrentHashMap<IDeviceConnection, Any>()
+        val sendLocks = java.util.concurrent.ConcurrentHashMap<IDeviceConnection, ReentrantLock>()
 
         // Khóa TOÀN CỤC riêng cho Bluetooth Classic — dùng chung cho MỌI connection
         // loại BT, kể cả máy in tích hợp (Sunmi/iMin/Pax connect qua Bluetooth nội bộ,
@@ -47,15 +50,104 @@ class PrinterThermal {
         // chạy tuần tự loại bỏ hoàn toàn khả năng ghi chồng lấn đó. LAN/USB không dùng
         // khóa này nên vẫn in song song với nhau và với Bluetooth như cũ.
         @JvmStatic
-        val bluetoothGlobalLock = Any()
+        val bluetoothGlobalLock = ReentrantLock()
 
+        /**
+         * Khoá gửi của [conn]. Là [ReentrantLock] (không phải `synchronized`) để lệnh in
+         * chờ khoá CÓ THỜI HẠN ([tryLockForPrint]): trước đây một lần ghi Bluetooth bị
+         * kẹt (máy in tích hợp ngừng nhận dữ liệu) giữ khoá chung mãi mãi, mọi lần in
+         * sau xếp hàng chờ khoá rồi đều hết hạn ở Dart -> "máy in đang bận" liên tục cho
+         * tới khi tắt hẳn app. Mọi chỗ dùng khoá phải đi qua `withLock` / [tryLockForPrint].
+         */
         @JvmStatic
-        fun lockFor(conn: IDeviceConnection): Any {
+        fun lockFor(conn: IDeviceConnection): ReentrantLock {
             if (conn.getConnectType() == POSConnect.DEVICE_TYPE_BLUETOOTH) {
                 return bluetoothGlobalLock
             }
-            return sendLocks.getOrPut(conn) { Any() }
+            return sendLocks.getOrPut(conn) { ReentrantLock() }
         }
+
+        /** Chờ khoá tối đa ngần này cho một lệnh in; quá thì báo bận thật. */
+        const val PRINT_LOCK_WAIT_MS = 20_000L
+
+        /**
+         * Lấy khoá gửi của [conn] để in, chờ tối đa [PRINT_LOCK_WAIT_MS]. Không lấy được
+         * (lệnh trước còn giữ quá lâu) -> [PrinterStatusException] `PRINTER_BUSY`.
+         */
+        /** Ai đang giữ khoá in (khoá -> [thiết bị, thời điểm bắt đầu]) — chỉ để chẩn đoán lỗi `PRINTER_BUSY`. */
+        private val lockHolders = java.util.concurrent.ConcurrentHashMap<ReentrantLock, Pair<String, Long>>()
+
+        @JvmStatic
+        fun <T> withPrintLock(conn: IDeviceConnection, block: () -> T): T {
+            val lock = lockFor(conn)
+            if (!lock.tryLock(PRINT_LOCK_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                // Báo rõ AI đang giữ khoá và giữ bao lâu: khoá Bluetooth dùng chung cho máy in tích hợp và mọi máy
+                // Bluetooth ngoài, nên "bận" có thể là do một máy khác (hoặc một lệnh in kẹt) chứ không phải máy này.
+                val holder = lockHolders[lock]
+                val detail = holder?.let {
+                    " (đang in cho ${it.first} đã ${(android.os.SystemClock.elapsedRealtime() - it.second) / 1000}s)"
+                } ?: ""
+                Log.w("PRINT_BUSY", "Chờ khoá in ${conn.getConnectInfo()} quá ${PRINT_LOCK_WAIT_MS / 1000}s$detail")
+                throw PrinterStatusException(
+                    "PRINTER_BUSY",
+                    "Máy in đang bận với lệnh in khác quá ${PRINT_LOCK_WAIT_MS / 1000}s$detail"
+                )
+            }
+            // Khoá tái nhập (ReentrantLock): chỉ ghi / xoá ở lần giữ NGOÀI CÙNG để lệnh lồng nhau không xoá nhầm.
+            val outermost = lock.holdCount == 1
+            try {
+                if (outermost) lockHolders[lock] = (conn.getConnectInfo() ?: "?") to android.os.SystemClock.elapsedRealtime()
+                return block()
+            } finally {
+                if (outermost) lockHolders.remove(lock)
+                lock.unlock()
+            }
+        }
+
+        /** Lệnh ghi không xong trong (gốc + theo số byte) thì coi là kẹt. */
+        private const val STALL_BASE_MS = 10_000L
+        private const val STALL_MIN_BYTES_PER_SEC = 8_000L
+
+        private val stallWatchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "printer-send-watchdog").apply { isDaemon = true }
+        }
+
+        /**
+         * Chạy [block] (ghi [bytes] byte tới [conn]) có canh giờ: quá hạn thì ĐÓNG [conn]
+         * để lệnh ghi đang chặn thoát ra (đóng socket làm `write` ném lỗi) và báo
+         * `PRINTER_STALLED` — máy in ngừng nhận dữ liệu (hết giấy / mở nắp / dịch vụ máy
+         * in tích hợp khởi động lại). Kết nối đã đóng nên lần in sau tự nối lại.
+         *
+         * LAN đã có canh giờ riêng trong [LanSocketConnection]; dùng cho Bluetooth / máy in
+         * tích hợp / USB.
+         */
+        @JvmStatic
+        fun <T> withStallWatchdog(conn: IDeviceConnection, bytes: Int, block: () -> T): T {
+            val budgetMs = STALL_BASE_MS + bytes * 1000L / STALL_MIN_BYTES_PER_SEC
+            val fired = java.util.concurrent.atomic.AtomicBoolean(false)
+            val task = stallWatchdog.schedule({
+                fired.set(true)
+                Log.w("PRINT_SEND", "Gửi $bytes byte kẹt quá ${budgetMs}ms, đóng kết nối để thoát")
+                runCatching { conn.close() }
+            }, budgetMs, TimeUnit.MILLISECONDS)
+            try {
+                val result = block()
+                if (fired.get()) throw stalled(budgetMs)
+                return result
+            } catch (e: PrinterStatusException) {
+                throw e
+            } catch (e: Exception) {
+                if (fired.get()) throw stalled(budgetMs)
+                throw e
+            } finally {
+                task.cancel(false)
+            }
+        }
+
+        private fun stalled(budgetMs: Long) = PrinterStatusException(
+            "PRINTER_STALLED",
+            "Máy in không nhận dữ liệu sau ${budgetMs / 1000}s (hết giấy, mở nắp hoặc máy in đang lỗi)"
+        )
 
         /**
          * Gửi hết [data] theo từng gói [chunkSize] và KIỂM TRA số byte thật sự gửi được.
@@ -171,6 +263,12 @@ class PrinterThermal {
         // số lần thử rồi mới ném lỗi như cũ.
         private const val FIRST_CHUNK_MAX_RETRY = 8
 
+        /** Chờ giữa các lần nối lại socket LAN khi gói đầu gửi hỏng (tổng ~11s). */
+        private val LAN_FIRST_CHUNK_RECONNECT_DELAYS_MS = longArrayOf(300, 700, 1200, 2000, 3000, 4000)
+
+        /** Tổng thời gian tối đa cho các lần nối lại gói đầu (mỗi lần mở lại còn tự thử ~6s). */
+        private const val LAN_FIRST_CHUNK_BUDGET_MS = 15_000L
+
         /** Hạn chờ một tem gửi xong qua LAN tự quản (watchdog ghi tự cắt sớm hơn nếu kẹt). */
         private const val LAN_LABEL_SEND_TIMEOUT_MS = 30_000L
         private const val FIRST_CHUNK_RETRY_BASE_DELAY_MS = 150L
@@ -198,6 +296,50 @@ class PrinterThermal {
             return sent
         }
 
+        /**
+         * Lần in ảnh trước tới máy này bị dở (cờ [PrintDirtyStore]): xả bộ đệm máy in TRƯỚC khi gửi
+         * bất cứ gì khác — kể cả lệnh hỏi trạng thái giấy, vì máy đang kẹt giữa ảnh sẽ nuốt luôn
+         * những byte đó làm dữ liệu ảnh. Lỗi xả KHÔNG chặn việc in (lệnh in tự báo lỗi nếu kết
+         * nối hỏng). LAN đã xả lúc mở socket nên ở đây cờ thường đã xoá, bỏ qua.
+         *
+         * [paced]: máy Bluetooth ngoài nhận chậm (bộ đệm nhỏ) -> gửi phần xả theo đúng tốc độ in.
+         */
+        @JvmStatic
+        fun flushPrinterIfDirty(conn: IDeviceConnection, paced: Boolean) {
+            val key = conn.getConnectInfo()
+            if (!PrintDirtyStore.isDirty(key)) return
+            try {
+                val bytes = PrintDirtyStore.FLUSH_BYTES
+                if (paced) {
+                    withStallWatchdog(conn, bytes.size) { sendPaced(conn, bytes) }
+                } else {
+                    sendAllSync(conn, bytes, 4096)
+                }
+                Thread.sleep(PrintDirtyStore.SETTLE_MS)
+                PrintDirtyStore.clear(key)
+                Log.i("PRINT_FLUSH", "Đã xả bộ đệm $key sau lần in dở")
+            } catch (e: Exception) {
+                Log.w("PRINT_FLUSH", "Xả bộ đệm $key lỗi: ${e.message}")
+            }
+        }
+
+        /** Gửi [data] cho máy Bluetooth theo tốc độ mục tiêu (xem BT_TARGET_BYTES_PER_SEC). */
+        private fun sendPaced(conn: IDeviceConnection, data: ByteArray) {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            var offset = 0
+            while (offset < data.size) {
+                val count = Math.min(BT_CHUNK_SIZE, data.size - offset)
+                val sent = conn.sendSync(data.copyOfRange(offset, offset + count))
+                if (sent <= 0) {
+                    throw java.io.IOException("Xả bộ đệm Bluetooth thất bại tại byte $offset/${data.size}")
+                }
+                offset += sent
+                val dueMs = offset * 1000L / BT_TARGET_BYTES_PER_SEC
+                val aheadMs = dueMs - (android.os.SystemClock.elapsedRealtime() - startedAt)
+                if (aheadMs > 0) Thread.sleep(aheadMs)
+            }
+        }
+
         @JvmStatic
         fun sendAllSync(conn: IDeviceConnection, data: ByteArray, chunkSize: Int) {
             var offset = 0
@@ -212,8 +354,43 @@ class PrinterThermal {
                     sent = retryFirstChunkSync(conn::sendSync, chunk, "PRINT_SEND")
                 }
 
+                // Máy in LAN nhận kết nối rồi đóng ngay (hay gặp khi máy vừa bật / đổi IP / có thiết
+                // bị khác đang in): gói đầu gửi hỏng. Mở lại socket mới và gửi lại — thử nhiều lần với
+                // thời gian chờ tăng dần thay vì báo lỗi. Máy in CÓ THỂ đã nhận một phần (lỗi TCP báo
+                // trễ) nên reopen() đánh dấu "in dở" để socket mới xả bộ đệm trước khi gửi lại.
+                if (sent <= 0 && offset == 0 && conn is LanSocketConnection && !conn.writeStalled) {
+                    val startedAt = android.os.SystemClock.elapsedRealtime()
+                    for ((i, delay) in LAN_FIRST_CHUNK_RECONNECT_DELAYS_MS.withIndex()) {
+                        // Có hạn: máy in đang bị thiết bị khác giữ (Gprinter chỉ nhận MỘT kết nối, có lúc
+                        // không nhận kết nối mới cả ~45s sau khi hai máy cùng in) thì thử mãi tới quá hạn
+                        // phía Dart (60s) -> app báo "không phản hồi" và bỏ phiếu, trong khi native vẫn
+                        // chạy tiếp và có thể in muộn (log 27/11 15:19–15:20). Hết hạn thì báo
+                        // PRINTER_BUSY: phiếu CHƯA vào máy, app giữ phiếu và tự in lại khi máy rảnh.
+                        if (android.os.SystemClock.elapsedRealtime() - startedAt + delay > LAN_FIRST_CHUNK_BUDGET_MS) break
+                        Log.w("PRINT_SEND", "Gói đầu gửi hỏng, nối lại lần ${i + 1}/${LAN_FIRST_CHUNK_RECONNECT_DELAYS_MS.size} sau ${delay}ms")
+                        Thread.sleep(delay)
+                        if (!conn.reopen()) continue
+                        sent = conn.sendSync(chunk)
+                        if (sent > 0) break
+                    }
+                }
+
                 if (sent <= 0) {
-                    val reason = (conn as? LanSocketConnection)?.lastErrorMessage
+                    val lan = conn as? LanSocketConnection
+                    if (lan?.writeStalled == true) {
+                        throw PrinterStatusException(
+                            "PRINTER_STALLED",
+                            lan.lastErrorMessage ?: "Máy in không nhận dữ liệu"
+                        )
+                    }
+                    if (lan != null && offset == 0) {
+                        throw PrinterStatusException(
+                            "PRINTER_BUSY",
+                            "Máy in chưa nhận kết nối (đang bận với thiết bị khác?): " +
+                                (lan.lastErrorMessage ?: "gửi gói đầu thất bại")
+                        )
+                    }
+                    val reason = lan?.lastErrorMessage
                     throw java.io.IOException(
                         "Gửi dữ liệu tới máy in thất bại tại byte $offset/${data.size} " +
                             (reason?.let { "($it)." }
@@ -283,6 +460,21 @@ class PrinterThermal {
 
     enum class PaperStatus { OK, NEAR_END, PAPER_END, COVER_OPEN, UNKNOWN }
 
+    /**
+     * Trạng thái giấy máy in báo ở lần in gần nhất, theo `device_id` của lệnh in — app đọc qua
+     * `paper_status` để báo "sắp hết giấy" (cảm biến gần hết của máy in) mà không phải hỏi máy in
+     * thêm lần nào. `UNKNOWN`: máy không trả lời lệnh hỏi (không biết có cảm biến hay không).
+     */
+    object PaperStatusStore {
+        private val last = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+        fun record(deviceId: String?, status: PaperStatus) {
+            if (!deviceId.isNullOrEmpty()) last[deviceId] = status.name
+        }
+
+        fun get(deviceId: String): String? = last[deviceId]
+    }
+
     /** Lỗi do trạng thái máy in (hết giấy, mở nắp) — mang mã lỗi riêng lên Dart. */
     class PrinterStatusException(val code: String, message: String) : Exception(message)
 
@@ -333,7 +525,9 @@ class PrinterThermal {
                 // toàn qua đường này.
 
                 // Dựng dữ liệu ảnh thô (GS v 0) sử dụng bộ nhị phân hóa chất lượng cao (threshold 200) để giữ nguyên chất lượng ảnh gốc của Flutter
-                val rasterBytes = getEscPosRasterBytes(bitmap)
+                // Máy in tích hợp: làm rõ nét mảnh 1 chấm (xem ThinStrokeBooster). Máy in
+                // ngoài (LAN/USB/Bluetooth) giữ nguyên ảnh như trước.
+                val rasterBytes = getEscPosRasterBytes(bitmap, boostThinStrokes = isTargetBuiltIn)
                 bitmap.recycle()
 
                 val stream = java.io.ByteArrayOutputStream()
@@ -375,7 +569,21 @@ class PrinterThermal {
 
                 // Tuần tự hóa việc gửi TRÊN CÙNG máy này (khóa theo connection).
                 // Các máy khác dùng khóa khác nên vẫn in song song, không đợi nhau.
-                synchronized(lockFor(curConnect)) {
+                // Chờ khoá có hạn: lệnh trước kẹt thì báo PRINTER_BUSY thay vì chờ mãi.
+                withPrintLock(curConnect) {
+                    // Máy in tích hợp (Sunmi) không đi qua cổng ngoài nên không cần xả / ghi sổ.
+                    val trackDirty = !isTargetBuiltIn
+                    val dirtyKey = curConnect.getConnectInfo()
+                    if (trackDirty) flushPrinterIfDirty(curConnect, paced = isBluetooth)
+                    // LAN: socket vừa mở thì xả LUÔN (không cần cờ): điện thoại khác có thể vừa để máy in dở một
+                    // lệnh ảnh mà thiết bị này không hề biết. 0x00 là lệnh rỗng, máy sạch bỏ qua.
+                    if (trackDirty && curConnect is LanSocketConnection && curConnect.takeFreshSocket()) {
+                        try {
+                            sendAllSync(curConnect, PrintDirtyStore.FLUSH_BYTES, 4096)
+                        } catch (e: Exception) {
+                            Log.w("PRINT_FLUSH", "Xả bộ đệm socket mới lỗi: ${e.message}")
+                        }
+                    }
                     // Hết giấy / mở nắp: KHÔNG gửi phiếu. Nhiều máy vẫn nhận dữ liệu vào bộ
                     // nhớ rồi in khi thay giấy xong -> phiếu ra trễ, nhân viên đã in lại
                     // thì ra 2 phiếu. Báo lỗi ngay để người dùng xử lý rồi in lại.
@@ -395,7 +603,9 @@ class PrinterThermal {
                             else -> Unit
                         }
                     }
-                    when (queryPaperStatus(curConnect)) {
+                    val paper = queryPaperStatus(curConnect)
+                    PaperStatusStore.record(call.argument<String>("device_id"), paper)
+                    when (paper) {
                         PaperStatus.PAPER_END -> throw PrinterStatusException(
                             "PRINTER_OUT_OF_PAPER", "Máy in hết giấy"
                         )
@@ -404,6 +614,10 @@ class PrinterThermal {
                         )
                         else -> Unit
                     }
+                    // Ghi sổ "đang in dở" TRƯỚC byte đầu (ghi đĩa đồng bộ, một lần cho cả lệnh in):
+                    // app bị kill / crash giữa chừng thì lần in sau vẫn biết mà xả. Chỉ xoá sổ khi
+                    // cả lệnh đã gửi xong; mọi lỗi / gián đoạn ở giữa đều để lại cờ.
+                    if (trackDirty) PrintDirtyStore.mark(dirtyKey)
                     if (isBluetooth && !isTargetBuiltIn) {
                         // Máy in Bluetooth ngoài: gửi ĐỀU theo tốc độ mục tiêu (bản cũ: gói
                         // 120B, nghỉ 4ms mỗi gói + 80ms mỗi 1500B ≈ 11KB/s nhưng dồn cục).
@@ -411,6 +625,7 @@ class PrinterThermal {
                         // in ~50mm/s, chậm hơn nữa khi pin yếu) đã thử ở 20–30KB/s đều TRÀN
                         // bộ đệm -> mất byte -> lệnh ảnh lệch, in ra ký tự lạ giữa bill.
                         // ~11KB/s là mức an toàn đã kiểm chứng trên nhiều máy.
+                        withStallWatchdog(curConnect, allBytes.size) {
                         val startedAt = android.os.SystemClock.elapsedRealtime()
                         var offset = 0
                         while (offset < allBytes.size) {
@@ -437,6 +652,7 @@ class PrinterThermal {
                             val aheadMs = dueMs - (android.os.SystemClock.elapsedRealtime() - startedAt)
                             if (aheadMs > 0) Thread.sleep(aheadMs)
                         }
+                        }
                     } else {
                         // USB/LAN/máy in tích hợp: cũng phải chia gói. Gửi cả cục cho đơn
                         // dài (ảnh vài chục–trăm KB) làm tràn buffer máy in/socket:
@@ -444,8 +660,16 @@ class PrinterThermal {
                         // đợi cho đủ số byte mà lệnh GS v 0 đã khai báo nên treo luôn —
                         // ăn mất cả lệnh cắt và job in kế tiếp.
                         // Gói 4KB lớn hơn Bluetooth nhiều nên vẫn nhanh, không cần sleep.
-                        sendAllSync(curConnect, allBytes, 4096)
+                        if (curConnect is LanSocketConnection) {
+                            // LAN có canh giờ riêng (LanSocketConnection).
+                            sendAllSync(curConnect, allBytes, 4096)
+                        } else {
+                            withStallWatchdog(curConnect, allBytes.size) {
+                                sendAllSync(curConnect, allBytes, 4096)
+                            }
+                        }
                     }
+                    if (trackDirty) PrintDirtyStore.clear(dirtyKey)
                 }
 
                 Handler(Looper.getMainLooper()).post {
@@ -453,55 +677,37 @@ class PrinterThermal {
                 }
             } catch (e: Exception) {
                 val code = (e as? PrinterStatusException)?.code ?: "PRINT_ERROR"
+                // Máy in tích hợp (Sunmi): kèm trạng thái THẬT của dịch vụ máy in lúc lỗi (2 đang khởi động, 3 lỗi
+                // giao tiếp, 7 lỗi dao cắt, 505 không có máy in, 507 lỗi cập nhật...) để app báo đúng nguyên nhân.
+                // Trước đây app báo "đang bận" cho mọi lỗi này. Lỗi đã có mã riêng (hết giấy, mở nắp...) khỏi hỏi lại.
+                val state = if (isTargetBuiltIn && e !is PrinterStatusException) {
+                    runCatching { SunmiPrinterStatus.query() }.getOrNull()
+                } else null
+                val details = if (state != null && state != 1) mapOf("printer_state" to state) else null
                 Handler(Looper.getMainLooper()).post {
-                    result.error(code, e.message, null)
+                    result.error(code, e.message, details)
                 }
             }
         }
     }
 
-    private fun getEscPosRasterBytes(bitmap: Bitmap): ByteArray {
+    private fun getEscPosRasterBytes(bitmap: Bitmap, boostThinStrokes: Boolean = false): ByteArray {
         val width = bitmap.width
         val height = bitmap.height
         val widthBytes = (width + 7) / 8
 
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-
-        // 1) Nhị phân hoá toàn ảnh MỘT lần bằng số nguyên (trước đây tính xám bằng
-        //    Double cho từng điểm + ghi từng byte qua ByteArrayOutputStream — chậm trên
-        //    máy POS yếu). Kết quả giống hệt: cháy khi alpha > 50 và xám < 200, với
-        //    xám = 0.299R + 0.587G + 0.114B (nhân 1000 để giữ số nguyên, không sai lệch).
-        //
-        //    Ngưỡng 200 — KHÔNG hạ về 128: đầu in nhiệt chỉ có cháy/trắng; chữ anti-alias
-        //    gồm lõi đậm + viền xám, ngưỡng 128 chỉ còn bộ xương mảnh -> in RẤT MỜ (đã
-        //    ghi nhận trên máy BLE ở cả iOS và Android). Dùng chung cho mọi kết nối.
-        val bits = ByteArray(widthBytes * height)
-        val blankRow = BooleanArray(height)
-        for (y in 0 until height) {
-            val rowPixel = y * width
-            val rowByte = y * widthBytes
-            var any = 0
-            for (xByte in 0 until widthBytes) {
-                var byteVal = 0
-                val x0 = xByte * 8
-                val xEnd = Math.min(x0 + 8, width)
-                var x = x0
-                while (x < xEnd) {
-                    val pixel = pixels[rowPixel + x]
-                    if (((pixel ushr 24) and 0xff) > 50) {
-                        val gray1000 = 299 * ((pixel shr 16) and 0xff) +
-                            587 * ((pixel shr 8) and 0xff) +
-                            114 * (pixel and 0xff)
-                        if (gray1000 < 200_000) byteVal = byteVal or (0x80 ushr (x - x0))
-                    }
-                    x++
-                }
-                bits[rowByte + xByte] = byteVal.toByte()
-                any = any or byteVal
-            }
-            blankRow[y] = any == 0
+        // 1) Nhị phân hoá ảnh theo từng DẢI dòng ([RasterBinarizer]): không cấp phát mảng điểm ảnh cho cả
+        //    ảnh (hoá đơn 150 món ở khổ 80mm ~57MB). Quy tắc: cháy khi alpha > 50 và xám < 200, với
+        //    xám = 0.299R + 0.587G + 0.114B (số nguyên, nhân 1000). Ngưỡng 200 — KHÔNG hạ về 128: đầu in
+        //    nhiệt chỉ có cháy/trắng; chữ anti-alias gồm lõi đậm + viền xám, ngưỡng 128 chỉ còn bộ xương
+        //    mảnh -> in RẤT MỜ (đã ghi nhận trên máy BLE ở cả iOS và Android). Dùng chung cho mọi kết nối.
+        val raster = RasterBinarizer.binarize(width, height) { startRow, rowCount, buffer ->
+            bitmap.getPixels(buffer, 0, width, 0, startRow, width, rowCount)
         }
+        var bits = raster.bits
+        val blankRow = raster.blankRow
+        // Chỉ thêm chấm trên dòng đã có chấm đen nên [blankRow] không đổi.
+        if (boostThinStrokes) bits = ThinStrokeBooster.boost(bits, widthBytes, width, height)
 
         // 2) Dựng lệnh. Chia ảnh thành nhiều DẢI `GS v 0` tối đa 128 dòng: nhồi cả bill
         //    dài vào một lệnh sẽ vượt giới hạn chiều cao raster của máy in (Epson chỉ
@@ -560,7 +766,7 @@ class PrinterThermal {
         val printer = POSPrinter(curConnect)
         val text = call.argument<String>("text") ?: ""
         try {
-            synchronized(lockFor(curConnect)) {
+            lockFor(curConnect).withLock {
                 printer.initializePrinter()
                     .printText(text, 0, POSConst.ALIGNMENT_LEFT, 0)
                     .feedLine()
@@ -594,7 +800,7 @@ class PrinterThermal {
                 "CODE93" -> 72
                 else -> 73
             }
-            synchronized(lockFor(curConnect)) {
+            lockFor(curConnect).withLock {
                 printer.initializePrinter()
                     .printBarCode(code, type, width, height, 2)
                     .feedLine()
@@ -632,7 +838,7 @@ class PrinterThermal {
             // 5. Cut paper (GS V 66 1)
             stream.write(byteArrayOf(0x1D, 0x56, 0x42, 0x01))
 
-            synchronized(lockFor(curConnect)) {
+            lockFor(curConnect).withLock {
                 curConnect.sendData(stream.toByteArray())
             }
             result.success(true)
@@ -679,7 +885,7 @@ class PrinterThermal {
                 result.success(false)
                 return
             }
-            synchronized(lockFor(curConnect)) {
+            lockFor(curConnect).withLock {
                 sendAllSync(curConnect, bytes, bytes.size)
             }
             result.success(true)
@@ -698,7 +904,7 @@ class PrinterThermal {
             // ESC p 0 25 250 (Pin 2) & ESC p 1 25 250 (Pin 5)
             stream.write(byteArrayOf(0x1B, 0x70, 0x00, 0x19, 0xFA.toByte(), 0x1B, 0x70, 0x01, 0x19, 0xFA.toByte()))
             val bytes = stream.toByteArray()
-            synchronized(lockFor(curConnect)) {
+            lockFor(curConnect).withLock {
                 curConnect.sendData(bytes)
             }
             result.success(true)

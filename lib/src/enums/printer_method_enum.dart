@@ -11,6 +11,7 @@ enum PrinterMethod {
   set_hold_usb_permission_queue,
   release_usb_permission_queue,
   get_usb_printers_needing_permission,
+  get_usb_printers,
   request_usb_permissions,
   scan_bt,
   stop_scan_bt,
@@ -27,9 +28,11 @@ enum PrinterMethod {
   print_barcode_esc,
   print_qrcode_esc,
   check_printer_status,
+  probe_bluetooth,
+  paper_status,
   auto_connect_built_in,
   has_built_in_printer,
   get_built_in_printer_paper_size,
   send_raw_bytes,
-  open_drawer;
+  open_drawer,
 }

@@ -1,10 +1,10 @@
 name: printer_label
 description: "Make printer label"
 homepage: https://github.com/MinhTung263/printer_label
-version: 2.4.1
+version: 2.5.5
 
 environment:
-  sdk: ">=3.4.0 <4.0.0"
+  sdk: ">=3.8.0 <4.0.0"
   flutter: ">=3.27.1"
 dependencies:
   flutter:
@@ -16,6 +16,10 @@ dependencies:
   barcode_widget: ^2.0.4
   screenshot: ^3.0.0
   plugin_platform_interface: ^2.1.8
+  # In ESC/POS trên máy tính (package:printer_label/desktop.dart): giải mã ảnh
+  # hoá đơn, gọi spooler Windows qua FFI.
+  image: ^4.5.0
+  ffi: ^2.1.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

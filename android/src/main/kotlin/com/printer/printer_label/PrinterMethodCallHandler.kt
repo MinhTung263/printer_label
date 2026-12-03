@@ -103,6 +103,14 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                     result.success(plugin.getUsbPrintersNeedingPermission())
                 }
 
+                "get_usb_printers" -> {
+                    // Đọc IEEE 1284 qua USB có thể mất tới ~1s mỗi máy: chạy nền.
+                    kotlin.concurrent.thread {
+                        val list = runCatching { plugin.getUsbPrinters() }.getOrDefault(emptyList())
+                        android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(list) }
+                    }
+                }
+
                 "request_usb_permissions" -> {
                     val deviceId = call.argument<String>("device_id")
                     plugin.requestUsbPermissions(result, deviceId)
@@ -262,6 +270,20 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                     }.start()
                 }
 
+                "paper_status" -> {
+                    val id = call.argument<String>("device_id")
+                    result.success(if (id.isNullOrEmpty()) null else PrinterThermal.PaperStatusStore.get(id))
+                }
+
+                "probe_bluetooth" -> {
+                    val mac = call.argument<String>("mac_address")
+                    if (mac.isNullOrEmpty()) {
+                        result.success(false)
+                        return
+                    }
+                    plugin.probeBluetooth(mac, result)
+                }
+
                 "check_printer_status" -> {
                     // Hỏi trạng thái thật thì BẮT BUỘC phải có socket. Máy in LAN dùng chung
                     // đã nhả socket sau lần in trước nên phải mở lại, nếu không sẽ báo
@@ -350,9 +372,191 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                     }
                 }
 
+                // Chạy nền giữ app in được khi tắt màn hình (xem PrintKeepAliveService).
+                "start_keep_alive" -> {
+                    val ctx = plugin.mContext
+                    if (ctx == null) {
+                        result.success(false)
+                    } else {
+                        val start = {
+                            try {
+                                PrintKeepAliveService.start(
+                                    ctx,
+                                    title = call.argument<String>("title") ?: "",
+                                    text = call.argument<String>("text") ?: "",
+                                    channelName = call.argument<String>("channel_name") ?: "",
+                                    stopLabel = call.argument<String>("stop_label"),
+                                )
+                                result.success(true)
+                            } catch (e: Exception) {
+                                // Android 12+: không cho bật foreground service khi app ở nền.
+                                result.success(false)
+                            }
+                        }
+                        // Android 13+: thông báo chạy nền chỉ hiện khi có quyền thông báo.
+                        // Từ chối vẫn bật dịch vụ (vẫn chạy nền, chỉ không thấy thông báo).
+                        if (call.argument<Boolean>("request_permission") == true) {
+                            plugin.requestNotificationPermission { start() }
+                        } else {
+                            start()
+                        }
+                    }
+                }
+
+                "recognize_text" -> {
+                    val ctx = plugin.mContext
+                    val path = call.argument<String>("path")
+                    if (ctx == null || path.isNullOrEmpty()) {
+                        result.success(null)
+                    } else {
+                        TextRecognitionHelper.recognize(ctx, path) { result.success(it) }
+                    }
+                }
+
+                "device_id" -> {
+                    val ctx = plugin.mContext
+                    result.success(ctx?.let { DeviceNameHelper.deviceId(it) })
+                }
+
+                "device_name" -> {
+                    val ctx = plugin.mContext
+                    result.success(ctx?.let { DeviceNameHelper.read(it) })
+                }
+
+                "can_auto_restart" -> {
+                    val ctx = plugin.mContext
+                    result.success(ctx != null && AgentAutoStart.canLaunchFromBackground(ctx))
+                }
+
+                "request_auto_restart" -> {
+                    val ctx: android.content.Context? = plugin.activity ?: plugin.mContext
+                    result.success(ctx?.let { AgentAutoStart.requestPermission(it) } ?: false)
+                }
+
+                "stop_keep_alive" -> {
+                    plugin.mContext?.let { PrintKeepAliveService.stop(it) }
+                    result.success(true)
+                }
+
+                "is_keep_alive_running" -> result.success(PrintKeepAliveService.isRunning)
+
+                // Tối ưu pin: ứng dụng bị tối ưu thì Android (nhất là máy Xiaomi / Oppo...) dừng dịch vụ
+                // nền sau một lúc tắt màn hình — trạm in ngừng nhận lệnh.
+                "is_ignoring_battery_optimizations" -> {
+                    val ctx = plugin.mContext
+                    val ok = if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                        true
+                    } else {
+                        val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE)
+                            as? android.os.PowerManager
+                        pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: true
+                    }
+                    result.success(ok)
+                }
+
+                // Mở danh sách "Tối ưu hoá pin" (không cần quyền đặc biệt — người dùng chọn app).
+                "open_battery_optimization_settings" -> {
+                    val ctx: android.content.Context? = plugin.activity ?: plugin.mContext
+                    val opened = runCatching {
+                        val intent = android.content.Intent(
+                            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx?.startActivity(intent)
+                        ctx != null
+                    }.getOrDefault(false)
+                    result.success(opened)
+                }
+
+                // Wi-Fi hiện tại / xung quanh để gợi ý chuyển đúng Wi-Fi của máy in.
+                "current_wifi" -> {
+                    val ctx = plugin.mContext
+                    result.success(ctx?.let { WifiHelper.current(it) })
+                }
+
+                "nearby_wifi" -> {
+                    val ctx = plugin.mContext
+                    if (ctx == null) {
+                        result.success(emptyList<String>())
+                    } else {
+                        kotlin.concurrent.thread {
+                            val list = WifiHelper.nearby(ctx)
+                            Handler(Looper.getMainLooper()).post { result.success(list) }
+                        }
+                    }
+                }
+
+                "nearby_wifi_networks" -> {
+                    val ctx = plugin.mContext
+                    if (ctx == null) {
+                        result.success(emptyList<Map<String, Any?>>())
+                    } else {
+                        kotlin.concurrent.thread {
+                            val list = WifiHelper.nearbyNetworks(ctx)
+                            Handler(Looper.getMainLooper()).post { result.success(list) }
+                        }
+                    }
+                }
+
+                "join_printer_wifi" -> {
+                    val ctx = plugin.mContext
+                    val ssid = call.argument<String>("ssid").orEmpty()
+                    if (ctx == null || ssid.isEmpty()) {
+                        result.success(false)
+                    } else {
+                        PrinterWifiJoiner.join(
+                            ctx,
+                            ssid,
+                            call.argument<String>("password").orEmpty(),
+                            call.argument<Int>("timeout_ms") ?: 15000,
+                            call.argument<Boolean>("stay") ?: false,
+                        ) { ok, _ -> result.success(ok) }
+                    }
+                }
+
+                "leave_printer_wifi" -> {
+                    val ctx = plugin.mContext
+                    kotlin.concurrent.thread {
+                        // Chờ mọi lệnh in LAN gửi xong rồi mới trả Wi-Fi — rút mạng
+                        // giữa chừng thì máy in nhận thiếu dữ liệu, không in ra.
+                        plugin.connections.values
+                            .filterIsInstance<LanSocketConnection>()
+                            .forEach { runCatching { it.awaitIdle(10_000) } }
+                        Thread.sleep(800) // máy in đọc nốt bộ đệm socket
+                        Handler(Looper.getMainLooper()).post {
+                            ctx?.let { PrinterWifiJoiner.leave(it) }
+                            result.success(true)
+                        }
+                    }
+                }
+
+                "open_wifi_settings" -> {
+                    val ctx: android.content.Context? = plugin.activity ?: plugin.mContext
+                    result.success(ctx?.let { WifiHelper.openSettings(it) } ?: false)
+                }
+
+                "is_usb_attached" -> {
+                    val deviceId = call.argument<String>("device_id")
+                    result.success(!deviceId.isNullOrEmpty() && plugin.isUsbAttached(deviceId))
+                }
+
                 "scan_net_printers" -> {
-                    // Callback của SDK chạy trên thread khác, main thread đọc sau 1.5s.
+                    // Một số máy Android lọc gói broadcast / multicast tới (tiết kiệm điện Wi-Fi)
+                    // trừ khi app giữ MulticastLock: không có thì máy in trả lời tin
+                    // `XP0001FIND` mà app không nhận được (không thấy máy in, nhất là máy
+                    // khác dải IP). Giữ khoá trong lúc quét, nhả ngay sau đó.
+                    val multicastLock = runCatching {
+                        val ctx: android.content.Context? = plugin.activity ?: plugin.mContext
+                        (ctx?.applicationContext?.getSystemService(android.content.Context.WIFI_SERVICE)
+                            as? android.net.wifi.WifiManager)
+                            ?.createMulticastLock("printer_label_scan")
+                            ?.apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                    }.getOrNull()
+                    // Callback của SDK chạy trên thread khác.
                     val devices = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any>>())
+                    val lastAddAt = java.util.concurrent.atomic.AtomicLong(0L)
                     net.posprinter.POSPrinter.searchNetDevice { udpDevice ->
                         if (udpDevice != null) {
                             val map = mapOf(
@@ -363,14 +567,28 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                                 "dhcp" to udpDevice.isDhcp
                             )
                             devices.add(map)
+                            lastAddAt.set(android.os.SystemClock.elapsedRealtime())
                         }
                     }
-                    // searchNetDevice works synchronously or asynchronously? 
-                    // Wait, usually it might be asynchronous. We should probably wait a bit or it returns immediately.
-                    // Assuming we wait 1.5 seconds.
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        result.success(synchronized(devices) { devices.toList() })
-                    }, 1500)
+                    // Trước đây chờ cứng 1,5s. Giờ trả sớm: đã có máy trả lời và 0,6s không
+                    // có thêm máy nào (máy in thường trả lời trong vài trăm ms) — kết quả
+                    // hiện nhanh hơn rõ khi có máy; không có máy nào thì vẫn chờ đủ 1,5s.
+                    val startedAt = android.os.SystemClock.elapsedRealtime()
+                    val handler = Handler(Looper.getMainLooper())
+                    val tick = object : Runnable {
+                        override fun run() {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            val last = lastAddAt.get()
+                            val quiet = last != 0L && now - startedAt >= 700 && now - last >= 600
+                            if (quiet || now - startedAt >= 1500) {
+                                runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
+                                result.success(synchronized(devices) { devices.toList() })
+                            } else {
+                                handler.postDelayed(this, 100)
+                            }
+                        }
+                    }
+                    handler.postDelayed(tick, 100)
                 }
 
                 "set_net_ip" -> {

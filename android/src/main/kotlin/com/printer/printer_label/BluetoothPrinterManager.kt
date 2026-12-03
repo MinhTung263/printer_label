@@ -2,6 +2,7 @@ package com.printer.printer_label
 
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -11,6 +12,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel.Result
 import net.posprinter.IDeviceConnection
@@ -23,6 +25,9 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
 
     // Biến điều khiển bộ lọc scan: true = chỉ hiển thị máy in, false = tất cả thiết bị BT
     private var filterPrinterOnly: Boolean = true
+    // MAC đã gửi lên Flutter trong lượt quét hiện tại (một máy có thể tới cả qua
+    // ACTION_FOUND lẫn ACTION_NAME_CHANGED). Chỉ đọc/ghi trên main thread.
+    private val emittedScanMacs = mutableSetOf<String>()
     private val scanHandler = Handler(Looper.getMainLooper())
 
     internal val btScanStreamHandler = object : EventChannel.StreamHandler {
@@ -75,27 +80,68 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
         }
     }
 
-    // Kiểm tra xem thiết bị Bluetooth có phải là máy in hay không dựa trên tên thiết bị
-    // kiểm tra theo danh sách từ khóa dài và tiền tố ngắn, cũng như các từ khóa "InnerPrinter" và "Printer"
-    internal fun isPrinter(device: BluetoothDevice): Boolean {
+    /**
+     * Thiết bị có phải máy in không — dựa vào Class of Device (loại thiết bị máy tự
+     * khai báo) trước, tên sau:
+     *  0. Thiết bị CHỈ có BLE → loại: Android in qua SPP (Classic) bằng POSConnect,
+     *     không có đường in BLE. Máy dual-mode (MJ5803...) phát thêm một địa chỉ BLE
+     *     riêng (vd C0:15:83:.. bên cạnh 00:15:83:..) → không loại thì hiện 2 lần, chọn
+     *     nhầm địa chỉ BLE sẽ không kết nối được.
+     *  1. Lớp IMAGING (máy in/máy quét) → nhận.
+     *  2. Tên khớp từ khoá máy in → nhận.
+     *  3. Lớp chắc chắn không phải máy in (điện thoại, máy tính, tai nghe/loa/TV,
+     *     đồng hồ, chuột/bàn phím, sức khoẻ, đồ chơi, mạng) → loại.
+     *  4. Máy THUẦN Bluetooth Classic không khai lớp (UNCATEGORIZED/MISC) và có tên → nhận.
+     *     Máy in giá rẻ (MJ5803...) hay khai lớp này. Chỉ áp dụng cho Classic/Dual:
+     *     thiết bị chỉ có BLE tìm thấy qua discovery luôn mang lớp UNCATEGORIZED
+     *     (vòng tay, đồng hồ...) nên với BLE chỉ dựa vào tên.
+     *
+     * [btClass]/[nameOverride]: lấy từ intent lúc quét (EXTRA_CLASS/EXTRA_NAME) vì
+     * `device.bluetoothClass`/`device.name` có thể chưa kịp cập nhật.
+     */
+    internal fun isPrinter(
+        device: BluetoothDevice,
+        btClass: BluetoothClass? = null,
+        nameOverride: String? = null,
+    ): Boolean {
         try {
-            val name = device.name ?: ""
+            val type = device.type
+            if (type == BluetoothDevice.DEVICE_TYPE_LE) return false
+
+            val major = (btClass ?: device.bluetoothClass)?.majorDeviceClass
+            if (major == BluetoothClass.Device.Major.IMAGING) return true
+
+            val name = nameOverride ?: device.name ?: ""
+            if (name.isEmpty()) return false
+            if (matchesPrinterName(name)) return true
+
+            if (major in NON_PRINTER_MAJORS) return false
+
+            // Chỉ máy THUẦN Classic: máy dual-mode (tai nghe, TV box... Bluetooth 5.x) dò qua sóng
+            // BLE cũng mang lớp UNCATEGORIZED nên lọt vào danh sách (đã gặp: "ZE8000", "A9 Pro Box").
+            // Máy in Classic thật (MJ5803...) khi dò Classic tự khai IMAGING/PRINTER -> nhận ở bước 1.
+            return type == BluetoothDevice.DEVICE_TYPE_CLASSIC &&
+                (major == BluetoothClass.Device.Major.UNCATEGORIZED ||
+                    major == BluetoothClass.Device.Major.MISC)
+        } catch (e: Exception) {
+            return false
+        }
+    }
+
+    // Tên có giống máy in không: danh sách từ khóa dài và tiền tố ngắn (giống iOS),
+    // cũng như các từ khóa "InnerPrinter" và "Printer".
+    private fun matchesPrinterName(name: String): Boolean {
+        try {
             val lowerName = name.lowercase()
             if (lowerName.isEmpty()) return false
 
-            // Danh sách từ khóa dài tự động khớp nếu xuất hiện ở bất kỳ đâu trong tên (giống iOS)
-            val longKeywords = listOf(
-                "print", "pos", "thermal", "spp", "label", "barcode", "receipt", "ticket",
-                "epson", "star", "citizen", "bixolon", "sewoo", "brother", "tsc", "sprt",
-                "hprt", "goojprt", "kiotviet", "sapo", "sunmi", "paperang", "peripage", "niimbot", "zijiang"
-            )
-            val matchesLong = longKeywords.any { lowerName.contains(it) }
+            // Từ khóa dài khớp ở bất kỳ đâu trong tên; model MINJCODE trần (MJ5803...) — xem
+            // PRINTER_NAME_KEYWORDS / MJ_MODEL (tạo một lần, hàm này chạy cho mỗi thiết bị quét thấy).
+            val matchesLong = PRINTER_NAME_KEYWORDS.any { lowerName.contains(it) } ||
+                MJ_MODEL.containsMatchIn(lowerName)
 
-            // Danh sách tiền tố ngắn (khớp ở đầu tên hoặc đi kèm khoảng trắng/gạch ngang/gạch dưới - giống iOS)
-            val shortPrefixes = listOf(
-                "mpt", "rpp", "rt", "pt", "xp", "gp", "zj", "qs", "nt", "mtp", "cc", "dl", "jc"
-            )
-            val matchesShort = shortPrefixes.any { prefix ->
+            // Tiền tố ngắn: khớp ở đầu tên hoặc đi kèm khoảng trắng/gạch ngang/gạch dưới (giống iOS)
+            val matchesShort = PRINTER_NAME_PREFIXES.any { prefix ->
                 lowerName.startsWith(prefix) ||
                 lowerName.contains("$prefix-") ||
                 lowerName.contains("$prefix ") ||
@@ -205,7 +251,10 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
-                    BluetoothDevice.ACTION_FOUND -> {
+                    // ACTION_FOUND thường tới khi CHƯA có tên; tên tới sau qua
+                    // ACTION_NAME_CHANGED → xét lại ở đó, không thì máy tên lạ bị bỏ sót.
+                    BluetoothDevice.ACTION_FOUND,
+                    BluetoothDevice.ACTION_NAME_CHANGED -> {
                         val device: BluetoothDevice? =
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 intent.getParcelableExtra(
@@ -216,9 +265,29 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                                 @Suppress("DEPRECATION")
                                 intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                             }
+                        val btClass: BluetoothClass? =
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                intent.getParcelableExtra(
+                                    BluetoothDevice.EXTRA_CLASS,
+                                    BluetoothClass::class.java
+                                )
+                            } else {
+                                @Suppress("DEPRECATION")
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_CLASS)
+                            }
+                        val extraName = intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
                         device?.let {
-                            if (!filterPrinterOnly || isPrinter(it)) {
-                                val map = mapOf("name" to (it.name ?: "Unknown"), "mac" to it.address)
+                            val mac = it.address
+                            if (mac in emittedScanMacs) return@let
+                            val name = extraName ?: it.name
+                            if (!filterPrinterOnly || isPrinter(it, btClass, name)) {
+                                // Chưa có tên thì chờ ACTION_NAME_CHANGED (trừ khi đang
+                                // hiện tất cả) để danh sách không có dòng "Unknown".
+                                if (name.isNullOrEmpty() && filterPrinterOnly &&
+                                    btClass?.majorDeviceClass != BluetoothClass.Device.Major.IMAGING
+                                ) return@let
+                                emittedScanMacs.add(mac)
+                                val map = mapOf("name" to (name ?: "Unknown"), "mac" to mac)
                                 scanHandler.post {
                                     scanEventSink?.success(map)
                                 }
@@ -236,8 +305,10 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             }
         }
         val filter = IntentFilter(BluetoothDevice.ACTION_FOUND).apply {
+            addAction(BluetoothDevice.ACTION_NAME_CHANGED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
         }
+        emittedScanMacs.clear()
         plugin.mContext?.registerReceiver(receiver, filter)
         btScanReceiver = receiver
 
@@ -298,6 +369,25 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                 return
             }
 
+            // Kết nối hiện có còn sống (VD lệnh in vừa nối xong): dùng luôn, không đóng —
+            // đóng ở đây là cắt ngang lệnh in đang gửi trên kết nối đó.
+            plugin.connections[deviceId]?.let { existing ->
+                if (existing.isConnect) {
+                    plugin.pendingConnects.remove(deviceId)?.complete(true)
+                    return
+                }
+            }
+            // Lệnh nối trước (đã hết hạn chờ) vẫn đang nối dở: chờ chính nó, KHÔNG mở kết nối mới —
+            // xem PrinterLabelPlugin.btConnectingSince.
+            if (plugin.btStillConnecting(deviceId)) {
+                plugin.scheduleConnectTimeout(
+                    deviceId,
+                    PrinterLabelPlugin.BT_CONNECT_TIMEOUT_MS,
+                    keepConnecting = true
+                )
+                return
+            }
+
             runCatching { plugin.connections[deviceId]?.close() }
 
             val device = POSConnect.createDevice(POSConnect.DEVICE_TYPE_BLUETOOTH) ?: run {
@@ -307,8 +397,17 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             }
             plugin.connections[deviceId] = device
             plugin.connectionTypes[deviceId] = ConnectionType.BT
-            device.connect(plugin.rawId(deviceId), plugin.makeConnectListener(deviceId))
-            plugin.scheduleConnectTimeout(deviceId)
+            plugin.btConnectingSince[deviceId] = android.os.SystemClock.elapsedRealtime()
+            device.connect(
+                plugin.rawId(deviceId),
+                // owner: sự kiện lỗi của kết nối CŨ (đã bị thay) không được xoá kết nối mới.
+                plugin.makeConnectListener(deviceId) { device }
+            )
+            plugin.scheduleConnectTimeout(
+                deviceId,
+                PrinterLabelPlugin.BT_CONNECT_TIMEOUT_MS,
+                keepConnecting = true
+            )
         } catch (e: Exception) {
             e.printStackTrace()
             plugin.connections.remove(deviceId)
@@ -319,7 +418,8 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
     }
 
     internal fun autoConnectBuiltIn(result: Result) {
-        if (!isBuiltInPrinter()) {
+        // Gồm cả máy POS chưa xác minh ("có thể có"): thử tìm máy in ảo.
+        if (!mayHaveBuiltInPrinter(plugin.mContext)) {
             result.success(false)
             return
         }
@@ -430,21 +530,20 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
 
     private fun findAndConnectBuiltInPrinter(adapter: BluetoothAdapter, result: Result) {
         try {
-            val pairedDevices: Set<BluetoothDevice>? = adapter.bondedDevices
-            // 1) Ưu tiên khớp theo tên (dùng danh sách chung)
-            var printerMac: String? = pairedDevices?.firstOrNull {
-                isBuiltInPrinterName(it.name)
-            }?.address
-            // 2) Fallback: thiết bị Bluetooth được nhận dạng là máy in (IMAGING/isPrinter)
-            if (printerMac == null) {
-                printerMac = pairedDevices?.firstOrNull {
-                    val majorClass = it.bluetoothClass?.majorDeviceClass
-                    majorClass == android.bluetooth.BluetoothClass.Device.Major.IMAGING || isPrinter(it)
-                }?.address
-            }
+            val printerMac: String? = pickBuiltInMac(adapter.bondedDevices)
 
             val mac = printerMac ?: run {
-                result.success(false)
+                // Chưa thấy máy in ảo: Bluetooth vừa bật có thể chưa nạp xong danh sách ghép đôi -> đọc lại sau một
+                // nhịp rồi MỚI kết luận (không chặn luồng giao diện).
+                Handler(Looper.getMainLooper()).postDelayed({
+                    val again = try { pickBuiltInMac(adapter.bondedDevices) } catch (_: Exception) { null }
+                    if (again != null) {
+                        connectBt(again, result, markBuiltIn = true)
+                    } else {
+                        concludeNoVirtualPrinter(adapter)
+                        result.success(false)
+                    }
+                }, NO_VIRTUAL_PRINTER_RECHECK_MS)
                 return
             }
 
@@ -821,25 +920,84 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
     companion object {
         internal const val REQUEST_ENABLE_BT = 1001
 
-        // Từ khóa nhận diện tên Bluetooth của máy in tích hợp — chỉ dùng làm LỚP DỰ
-        // PHÒNG (nguồn chính là builtInDeviceIds được đánh dấu lúc kết nối). Gom về
-        // một nơi để không bị lệch danh sách giữa các hàm.
-        private val BUILT_IN_NAME_KEYWORDS = listOf(
-            "SUNMI", "iMin", "Pax", "Urovo", "B68", "P068", "SmartPos",
-            "InnerPrinter", "Inner Printer",
-            "BluetoothPrinter", "Bluetooth Printer",
-            "Builtin Printer", "Built-in Printer"
+        /** Từ khóa tên máy in, khớp ở bất kỳ đâu trong tên (giống iOS). */
+        private val PRINTER_NAME_KEYWORDS = listOf(
+            "print", "pos", "thermal", "spp", "label", "barcode", "receipt", "ticket",
+            "epson", "star", "citizen", "bixolon", "sewoo", "brother", "tsc", "sprt",
+            "hprt", "goojprt", "kiotviet", "sapo", "sunmi", "paperang", "peripage", "niimbot", "zijiang",
+            "minjcode"
         )
 
-        /** Tên Bluetooth [name] có khớp mẫu máy in tích hợp không. */
-        internal fun isBuiltInPrinterName(name: String?): Boolean {
-            if (name.isNullOrEmpty()) return false
-            return BUILT_IN_NAME_KEYWORDS.any { name.contains(it, ignoreCase = true) }
+        /** MINJCODE phát tên model trần (MJ5803, MJ-8001...); "mj" + số để không dính Xiaomi Mijia (MJYD...). */
+        private val MJ_MODEL = Regex("^mj[-_ ]?\\d")
+
+        /** Tiền tố tên máy in ngắn (giống iOS). */
+        private val PRINTER_NAME_PREFIXES = listOf(
+            "mpt", "rpp", "rt", "pt", "xp", "gp", "zj", "qs", "nt", "mtp", "cc", "dl", "jc"
+        )
+
+        /** Lớp thiết bị chắc chắn không phải máy in (xem [isPrinter]). */
+        private val NON_PRINTER_MAJORS = setOf(
+            BluetoothClass.Device.Major.PHONE,
+            BluetoothClass.Device.Major.COMPUTER,
+            BluetoothClass.Device.Major.AUDIO_VIDEO,
+            BluetoothClass.Device.Major.WEARABLE,
+            BluetoothClass.Device.Major.PERIPHERAL,
+            BluetoothClass.Device.Major.HEALTH,
+            BluetoothClass.Device.Major.TOY,
+            BluetoothClass.Device.Major.NETWORKING,
+        )
+
+        /**
+         * Tên Bluetooth [name] có khớp mẫu máy in tích hợp không — LỚP DỰ PHÒNG
+         * (nguồn chính là builtInDeviceIds được đánh dấu lúc kết nối). Danh sách
+         * tên ở [BuiltInPrinterRules].
+         */
+        internal fun isBuiltInPrinterName(name: String?): Boolean =
+            BuiltInPrinterRules.isBuiltInName(name)
+    }
+
+    /**
+     * Chọn máy in tích hợp trong các thiết bị đã ghép đôi theo ĐIỂM
+     * ([BuiltInPrinterRules.pick]): máy in ảo (MAC giả, chưa từng dò qua sóng,
+     * tên nội bộ) thắng máy in Bluetooth ngoài đã ghép đôi — không còn lấy "máy
+     * in đầu tiên" theo thứ tự ngẫu nhiên.
+     */
+    private fun pickBuiltInMac(paired: Set<BluetoothDevice>?): String? {
+        // Chỉ theo tên (không theo lớp như isPrinter): BuiltInPrinterRules đã chấm lớp
+        // IMAGING riêng, nới thêm ở đây sẽ làm lệch điểm chọn máy in tích hợp.
+        val bonded = paired?.map {
+            it.toBonded(printerLike = matchesPrinterName(runCatching { it.name }.getOrNull() ?: ""))
+        } ?: return null
+        val tier = builtInTier(plugin.mContext)
+        val picked = BuiltInPrinterRules.pick(bonded, tier, strictVirtual = requiresVirtualPrinter()) ?: return null
+        // Máy chưa xác minh mà tìm được máy in ảo: từ giờ coi là có máy in tích
+        // hợp (các chốt isBuiltInPrinter() trong plugin + khổ giấy).
+        if (tier != BuiltInPrinterRules.Tier.VERIFIED || BuiltInPrinterRules.isStrong(picked)) {
+            markBuiltInPrinterConfirmed()
+        } else {
+            clearNoVirtualPrinterFound()
         }
+        return picked.mac
+    }
+
+    /** Chờ trước khi đọc lại danh sách ghép đôi để kết luận "không có máy in ảo". */
+    private val NO_VIRTUAL_PRINTER_RECHECK_MS = 1_500L
+
+    /**
+     * Hai lần đọc danh sách ghép đôi đều KHÔNG thấy máy in ảo -> máy này không có máy in tích hợp (xem
+     * [markNoVirtualPrinterFound]). Chỉ kết luận khi thật sự đọc được danh sách (Bluetooth bật, có quyền) và không
+     * phải máy Urovo (in bằng SDK riêng, không qua Bluetooth ảo).
+     */
+    private fun concludeNoVirtualPrinter(adapter: BluetoothAdapter) {
+        if (!adapter.isEnabled || !hasConnectPermission()) return
+        if (UrovoPrinterManager.isUrovoDevice()) return
+        Log.i("BUILTIN_PRINTER", "Không thấy máy in ảo trong danh sách ghép đôi: máy này không có máy in tích hợp")
+        markNoVirtualPrinterFound()
     }
 
     internal fun autoConnectBuiltInSync(): Boolean {
-        if (!isBuiltInPrinter()) {
+        if (!mayHaveBuiltInPrinter(plugin.mContext)) {
             return false
         }
 
@@ -910,24 +1068,24 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
         } catch (_: SecurityException) {
             null
         }
-        // 1) Ưu tiên khớp theo tên (dùng danh sách chung)
-        var printerMac: String? = pairedDevices?.firstOrNull {
-            val name = try { it.name } catch (_: SecurityException) { null }
-            isBuiltInPrinterName(name)
-        }?.address
-        // 2) Fallback: thiết bị Bluetooth được nhận dạng là máy in (IMAGING/isPrinter)
-        if (printerMac == null) {
-            printerMac = pairedDevices?.firstOrNull {
-                val majorClass = try { it.bluetoothClass?.majorDeviceClass } catch (_: SecurityException) { null }
-                majorClass == android.bluetooth.BluetoothClass.Device.Major.IMAGING || isPrinter(it)
-            }?.address
-        }
+        var printerMac: String? = pickBuiltInMac(pairedDevices)
 
-        val mac = printerMac ?: return false
+        if (printerMac == null) {
+            // Đọc lại sau một nhịp rồi mới kết luận (danh sách ghép đôi có thể chưa nạp xong). Đang ở luồng nền.
+            Thread.sleep(NO_VIRTUAL_PRINTER_RECHECK_MS)
+            printerMac = pickBuiltInMac(try { adapter.bondedDevices } catch (_: SecurityException) { null })
+        }
+        val mac = printerMac ?: run {
+            concludeNoVirtualPrinter(adapter)
+            return false
+        }
 
         // Kết nối đồng bộ và ĐÁNH DẤU đây là máy in tích hợp.
         return connectBtSync(mac, markBuiltIn = true)
     }
+
+    /** Chờ kết nối Bluetooth (kể cả chờ lệnh kết nối khác tới cùng máy) tối đa ngần này. */
+    private val CONNECT_WAIT_MS = 8_000L
 
     internal fun connectBtSync(macAddress: String, markBuiltIn: Boolean = false): Boolean {
         val deviceId = "BT:$macAddress"
@@ -940,23 +1098,63 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             // Stop scanning if any
             runCatching { adapter.cancelDiscovery() }
 
+            // Đang có lệnh kết nối KHÔNG đồng bộ tới đúng máy này (khởi động app / trạm in
+            // kiểm tra máy tích hợp): chờ nó xong rồi dùng luôn, KHÔNG đóng kết nối nó đang
+            // mở — trước đây hai đường đóng kết nối của nhau nên cả hai cùng thất bại.
+            val waitUntil = android.os.SystemClock.elapsedRealtime() + CONNECT_WAIT_MS
+            while ((plugin.pendingConnects.containsKey(deviceId) ||
+                    plugin.btStillConnecting(deviceId)) &&
+                android.os.SystemClock.elapsedRealtime() < waitUntil
+            ) {
+                Thread.sleep(100)
+            }
+            plugin.connections[deviceId]?.let { existing ->
+                if (existing.isConnect) {
+                    if (markBuiltIn) {
+                        plugin.builtInDeviceIds.add(deviceId)
+                        markBuiltInPrinterConfirmed()
+                    }
+                    return true
+                }
+            }
+
             runCatching { plugin.connections[deviceId]?.close() }
 
             val device = POSConnect.createDevice(POSConnect.DEVICE_TYPE_BLUETOOTH) ?: return false
             plugin.connections[deviceId] = device
             plugin.connectionTypes[deviceId] = ConnectionType.BT
+            plugin.btConnectingSince[deviceId] = android.os.SystemClock.elapsedRealtime()
 
             val latch = java.util.concurrent.CountDownLatch(1)
             val listener = net.posprinter.IConnectListener { code, _, _ ->
+                // Kết nối hỏng / đứt về sau: bỏ khỏi danh sách để lần in sau nối lại, thay
+                // vì dùng tiếp kết nối chết. Chỉ đụng tới CHÍNH kết nối này (đã bị thay thì
+                // để yên kết nối mới).
+                if (code == POSConnect.CONNECT_SUCCESS || code == POSConnect.CONNECT_FAIL ||
+                    code == POSConnect.CONNECT_INTERRUPT
+                ) {
+                    plugin.btConnectingSince.remove(deviceId)
+                }
+                if (code == POSConnect.CONNECT_FAIL || code == POSConnect.CONNECT_INTERRUPT) {
+                    if (plugin.connections[deviceId] === device) {
+                        plugin.connections.remove(deviceId)
+                        plugin.connectionTypes.remove(deviceId)
+                    }
+                    runCatching { device.close() }
+                }
                 latch.countDown()
             }
             device.connect(plugin.rawId(deviceId), listener)
 
-            // Chờ tối đa 3.5 giây cho việc kết nối hoàn tất
-            latch.await(3500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            // Bluetooth ảo của máy in tích hợp có lúc mất vài giây mới nối xong (máy vừa
+            // thức dậy, dịch vụ máy in vừa khởi động lại): 3,5s cũ hay hết hạn -> NO_CONNECTION.
+            latch.await(CONNECT_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
             val connected = device.isConnect
+            // Chưa nối xong trong hạn: GIỮ kết nối đang nối dở (nối xong muộn thì lần sau dùng
+            // luôn) — đóng ở đây là để máy in bị nối / đóng dồn dập. Quá BT_CONNECTING_MAX_MS mới bỏ.
             if (connected && markBuiltIn) {
                 plugin.builtInDeviceIds.add(deviceId)
+                markBuiltInPrinterConfirmed()
             }
             return connected
         } catch (e: Exception) {
