@@ -67,6 +67,10 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
         /** Đủ cho Android gửi SYN 3 lần (t=0, ~1s, ~3s) trước khi bỏ cuộc một lượt thử. */
         const val CONNECT_TIMEOUT_MS = 6_000
 
+        /** Một lượt bắt tay rồi mở socket mới (SYN mới đi ngay) — xem openSocket. Gprinter (đo
+         *  được) bỏ qua lượt bắt tay đầu cả khi bình thường, socket mới thì nối trong ~20ms. */
+        const val CONNECT_ATTEMPT_MS = 1_200
+
         /** Một gói (tối đa WRITE_CHUNK) ghi không xong trong khoảng này = coi như kết nối chết. */
         const val WRITE_STALL_TIMEOUT_MS = 10_000L
 
@@ -80,27 +84,36 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
 
         private val mainHandler = Handler(Looper.getMainLooper())
 
-        /**
-         * Máy in có lần gửi bị đứt GIỮA CHỪNG (rút dây, rớt Wi-Fi, kẹt ghi): bộ đệm máy còn
-         * dở một lệnh ảnh (`GS v 0` / `BITMAP`) nên nó nuốt tiếp bill sau làm dữ liệu ảnh -> in
-         * ký tự lạ, giấy chạy dài. Lần kết nối sau tới máy đó xả bằng [FLUSH_BYTES] trước.
-         */
-        private val dirty: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-
-        /** 1024 byte 0x00 (nuốt nốt phần ảnh còn thiếu) + `ESC @` (đưa máy về trạng thái đầu). */
-        private val FLUSH_BYTES = ByteArray(1026).also { it[1024] = 0x1B; it[1025] = 0x40 }
-
-        /** Chờ máy nuốt xong phần xả trước khi gửi bill. */
-        private const val FLUSH_SETTLE_MS = 50L
     }
 
     private val appContext = context?.applicationContext
+
+    init {
+        PrintDirtyStore.init(appContext)
+    }
 
     @Volatile private var socket: Socket? = null
     @Volatile private var output: OutputStream? = null
     @Volatile private var input: InputStream? = null
     @Volatile private var alive = false
     @Volatile private var connectInfo: String = ""
+
+    /**
+     * true từ lúc mở socket tới khi lệnh in ESC/POS đầu tiên lấy đi ([takeFreshSocket]). Lệnh đầu tiên trên
+     * socket mới phải xả bộ đệm máy in dù cờ "in dở" của THIẾT BỊ NÀY chưa bật: cờ nằm trên từng điện
+     * thoại, mà cửa hàng đông nhân viên thì điện thoại khác có thể vừa để máy in dở một lệnh ảnh.
+     */
+    @Volatile private var freshSocket = false
+
+    /**
+     * Nơi sở hữu đã gọi [close] (nhả sau khi in, hoặc HẾT GIỜ nối ở
+     * PrinterLabelPlugin.scheduleConnectTimeout) trong khi [openSocket] có thể vẫn đang thử nối ở
+     * luồng khác. Bật cờ này để vòng nối dừng và đóng ngay socket nối được muộn — trước đây socket
+     * đó sống tiếp ngoài danh sách kết nối, chiếm kết nối duy nhất của máy in (Gprinter/HPRT
+     * không nhận kết nối thứ 2) nên lượt nối lại của chính app thất bại, bill không in.
+     * Xoá khi có yêu cầu nối mới (connectSync) hoặc nối lại khi đang gửi ([reopen]).
+     */
+    @Volatile private var closedByOwner = false
 
     /** Lý do thất bại gần nhất (null = chưa lỗi). Đọc sau connectSync/sendSync để phân loại. */
     @Volatile var lastFailure: Failure? = null
@@ -127,6 +140,7 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
     // — makeConnectListener gọi Toast nên bắt buộc chạy trên main.
     override fun connect(info: String, listener: IConnectListener) {
         connectListener = listener
+        closedByOwner = false
         Thread({
             val ok = openSocket(info)
             val msg = lastErrorMessage ?: ""
@@ -140,6 +154,7 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun connect(info: String, listener: IPOSListener) {
+        closedByOwner = false
         Thread({
             val ok = openSocket(info)
             val msg = lastErrorMessage ?: info
@@ -154,6 +169,7 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun connectSync(info: String, listener: IPOSListener): Boolean {
+        closedByOwner = false
         val ok = openSocket(info)
         runCatching {
             listener.onStatus(
@@ -166,6 +182,7 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
 
     override fun connectSync(info: String, listener: IConnectListener): Boolean {
         connectListener = listener
+        closedByOwner = false
         val ok = openSocket(info)
         runCatching {
             listener.onStatus(
@@ -183,6 +200,27 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
         lastErrorMessage = null
         val host = info.substringBefore(':')
         val port = info.substringAfter(':', "").toIntOrNull() ?: DEFAULT_PORT
+        // Máy in vừa khởi động lại mạng (VD vừa đặt IP mới) hay bỏ qua gói SYN đầu; một
+        // connect() chờ cả CONNECT_TIMEOUT_MS chỉ gửi lại SYN ở ~1s, ~3s nên lỡ máy sẵn sàng
+        // ở giây thứ 3–6. Chia thành các lượt CONNECT_ATTEMPT_MS, mỗi lượt một socket mới
+        // (SYN đi ngay), trong tổng hạn cũ. Chỉ thử lại khi HẾT GIỜ (lỗi khác báo ngay).
+        val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
+        while (true) {
+            // Nơi gọi đã bỏ lượt nối này (hết giờ ở scheduleConnectTimeout -> close()): dừng,
+            // KHÔNG nối tiếp ở nền — xem [closedByOwner].
+            if (closedByOwner) return false
+            val left = (deadline - System.currentTimeMillis()).toInt()
+            val wait = minOf(CONNECT_ATTEMPT_MS, left).coerceAtLeast(500)
+            val ok = openSocketOnce(info, host, port, wait)
+            if (ok || lastFailure != Failure.TIMEOUT) return ok
+            if (deadline - System.currentTimeMillis() < 300) return false
+            Log.i(TAG, "$info chưa trả lời bắt tay sau ${wait}ms, mở lại kết nối")
+        }
+    }
+
+    private fun openSocketOnce(info: String, host: String, port: Int, timeoutMs: Int): Boolean {
+        lastFailure = null
+        lastErrorMessage = null
         val s = Socket()
         try {
             val address = InetAddress.getByName(host)
@@ -200,12 +238,22 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
             // 16KB: gửi xong ~65ms; TCP tự điều tiết theo bộ đệm máy in. Đã kiểm tra trên
             // Epson LAN: in đủ, không ký tự rác.
             s.sendBufferSize = 16 * 1024
-            s.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
+            s.connect(InetSocketAddress(address, port), timeoutMs)
+            if (closedByOwner) {
+                // Nối được nhưng nơi gọi đã bỏ (hết giờ) trong lúc chờ bắt tay: đóng ngay. Giữ lại
+                // thì socket "mồ côi" này chiếm kết nối DUY NHẤT của máy in nhiệt -> lượt nối kế
+                // tiếp của chính app bị máy in từ chối tới khi máy tự đóng socket (~10s).
+                Log.i(TAG, "$info nối được sau khi đã bị huỷ, đóng ngay")
+                runCatching { s.close() }
+                lastFailure = Failure.OTHER
+                return false
+            }
             s.soTimeout = 0
             socket = s
             output = s.getOutputStream()
             input = s.getInputStream()
             alive = true
+            freshSocket = true
             acquireWifiLock()
             flushIfDirty(info)
             return true
@@ -289,15 +337,46 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
         wifiLock = null
     }
 
+    /**
+     * Máy in nhận TCP rồi tự đóng ngay (đã đo: đóng sau ~1–2s khi chưa có dữ liệu, hoặc đang có
+     * phiên khác) làm gói đầu gửi hỏng ("Broken pipe"). Đóng cứng socket hỏng, mở lại socket
+     * MỚI tới cùng máy.
+     *
+     * "Gói đầu gửi hỏng" KHÔNG có nghĩa máy in chưa nhận byte nào: lỗi TCP báo trễ (byte đã vào
+     * máy in, lần ghi sau mới thấy đứt), và trước gói đầu socket này còn đã gửi phần xả / lệnh hỏi
+     * giấy. Máy in có thể đang kẹt giữa lệnh ảnh `GS v 0` -> phải XẢ trước khi gửi lại, nếu không
+     * nó nuốt `ESC @` + đầu lệnh ảnh mới làm dữ liệu ảnh cũ và phần ảnh còn lại in ra chữ rác ở đầu
+     * bill (lỗi khi nhiều máy cùng in / máy in vừa khởi động lại). Đánh dấu "in dở" để
+     * [openSocket] -> [flushIfDirty] xả ngay trên socket mới.
+     */
+    fun reopen(): Boolean {
+        val info = connectInfo
+        abort(socket)
+        socket = null
+        output = null
+        input = null
+        PrintDirtyStore.mark(info)
+        writeStalled = false
+        closedByOwner = false
+        return openSocket(info)
+    }
+
+    /** Lấy cờ "socket vừa mở, chưa gửi lệnh ESC/POS nào" (trả true đúng MỘT lần cho mỗi socket). */
+    fun takeFreshSocket(): Boolean {
+        val fresh = freshSocket
+        freshSocket = false
+        return fresh
+    }
+
     // ─── Ghi ─────────────────────────────────────────────────────────────────
 
     /** Lần gửi trước tới [info] đứt giữa chừng -> xả bộ đệm máy in (lỗi xả không chặn việc in). */
     private fun flushIfDirty(info: String) {
-        if (!dirty.contains(info)) return
+        if (!PrintDirtyStore.isDirty(info)) return
         try {
-            synchronized(writeLock) { writeFully(FLUSH_BYTES) }
-            Thread.sleep(FLUSH_SETTLE_MS)
-            dirty.remove(info)
+            synchronized(writeLock) { writeFully(PrintDirtyStore.FLUSH_BYTES) }
+            Thread.sleep(PrintDirtyStore.SETTLE_MS)
+            PrintDirtyStore.clear(info)
             Log.i(TAG, "Đã xả bộ đệm $info sau lần gửi đứt giữa chừng")
         } catch (e: Exception) {
             Log.w(TAG, "Xả bộ đệm $info lỗi: ${e.message}")
@@ -308,7 +387,16 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
      * Ghi hết [data] theo từng gói nhỏ, mỗi gói có watchdog: kẹt quá
      * WRITE_STALL_TIMEOUT_MS thì đóng socket để `write` ném lỗi thay vì treo vô hạn.
      */
+    /**
+     * Lần ghi gần nhất bị KẸT (máy in nhận kết nối nhưng không nhận dữ liệu — hết giấy,
+     * mở nắp, máy đang lỗi, hoặc mạng quá yếu), khác với lỗi ghi thường.
+     */
+    @Volatile
+    var writeStalled: Boolean = false
+        private set
+
     private fun writeFully(data: ByteArray) {
+        writeStalled = false
         val out = output ?: throw IOException("Chưa kết nối")
         var offset = 0
         while (offset < data.size) {
@@ -317,7 +405,9 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
             val guard = watchdog.schedule({
                 Log.w(TAG, "Ghi tới $connectInfo kẹt quá ${WRITE_STALL_TIMEOUT_MS}ms, đóng kết nối")
                 lastFailure = Failure.SEND_FAILED
-                lastErrorMessage = "Gửi dữ liệu kẹt quá ${WRITE_STALL_TIMEOUT_MS / 1000}s (mạng tới máy in quá yếu)"
+                writeStalled = true
+                lastErrorMessage = "Máy in không nhận dữ liệu sau ${WRITE_STALL_TIMEOUT_MS / 1000}s " +
+                    "(hết giấy, mở nắp, máy in đang lỗi hoặc mạng quá yếu)"
                 abort(s)
             }, WRITE_STALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             try {
@@ -466,7 +556,7 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
         if (lastFailure == null || lastFailure == Failure.OTHER) lastFailure = reason
         if (lastErrorMessage == null) lastErrorMessage = e.message ?: e.javaClass.simpleName
         Log.w(TAG, "Kết nối $connectInfo lỗi (${lastFailure}): $lastErrorMessage")
-        if (reason == Failure.SEND_FAILED) dirty.add(connectInfo)
+        if (reason == Failure.SEND_FAILED) PrintDirtyStore.mark(connectInfo)
         abort(socket)
         val info = connectInfo
         val msg = lastErrorMessage ?: ""
@@ -490,6 +580,7 @@ class LanSocketConnection(context: Context?) : IDeviceConnection {
      * còn trong buffer rồi FIN — không dùng RST, nếu không máy in có thể mất đuôi bill.
      */
     override fun close() {
+        closedByOwner = true
         alive = false
         writer?.interrupt()
         queue.clear()

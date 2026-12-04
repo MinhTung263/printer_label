@@ -44,6 +44,14 @@ abstract class PrinterLabelPlatform extends PlatformInterface {
   /// Returns a [PrinterStatus] value.
   Future<PrinterStatus> checkPrinterStatus({String? deviceId, String? type});
 
+  /// Android: máy in Bluetooth [macAddress] đang nối có thật sự còn sống không — xem
+  /// [PrinterLabel.probeBluetooth].
+  Future<bool> probeBluetooth({required String macAddress});
+
+  /// Android: trạng thái giấy máy in [deviceId] báo ở lần in gần nhất — xem
+  /// [PrinterLabel.lastPaperStatus].
+  Future<String?> lastPaperStatus({required String deviceId}) async => null;
+
   /// Gets a map of all currently active printer connections (only supported on Android).
   ///
   /// Returns a [Map] containing `deviceId` as keys and their connection states (`true`/`false`) as values.
@@ -90,6 +98,10 @@ abstract class PrinterLabelPlatform extends PlatformInterface {
   /// Android only. USB printers currently plugged in that the app has no
   /// permission for yet (e.g. right after the device was rebooted).
   Future<List<UsbPrinterInfo>> getUsbPrintersNeedingPermission();
+
+  /// Android only. Every plugged-in USB printer, with permission state and (when
+  /// permitted) its IEEE 1284 Device ID.
+  Future<List<UsbPrinterInfo>> getUsbPrinters() async => const [];
 
   /// Android only. Shows the system permission dialog for every USB printer
   /// returned by [getUsbPrintersNeedingPermission], or a specific printer if [deviceId] is specified.
