@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:printer_label/desktop.dart';
 
 void main() {
+  TcpPrinterPort.useFlagGate = false;
   group('ArpTable.parse', () {
     test('Windows `arp -a`', () {
       const out = '''

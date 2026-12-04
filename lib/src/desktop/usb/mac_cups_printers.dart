@@ -30,19 +30,21 @@ abstract final class MacCupsPrinters {
       await _run('lpinfo', ['--include-schemes', 'usb', '-v']),
     );
     final used = {for (final q in queues) q.uri};
-    final items =
-        [
-          for (final q in queues)
-            UsbPrinterInfo(
-              address: '$prefix${q.name}',
-              name: q.name.startsWith(queuePrefix)
-                  ? q.name.substring(queuePrefix.length).replaceAll('_', ' ')
-                  : q.name,
-              detail: q.uri.startsWith('usb:') ? 'USB' : q.uri.split(':').first,
-            ),
-        ]..sort(
-          (a, b) => (a.detail == 'USB' ? 0 : 1) - (b.detail == 'USB' ? 0 : 1),
-        );
+    final items = [
+      for (final q in queues)
+        // Hàng in USB còn sót lại sau khi rút máy (CUPS không tự xoá): máy không còn cắm
+        // thì không liệt kê — khách thấy "máy in ma" dù không cắm gì.
+        if (!q.uri.startsWith('usb:') || devices.contains(q.uri))
+          UsbPrinterInfo(
+            address: '$prefix${q.name}',
+            name: q.name.startsWith(queuePrefix)
+                ? q.name.substring(queuePrefix.length).replaceAll('_', ' ')
+                : q.name,
+            detail: q.uri.startsWith('usb:') ? 'USB' : q.uri.split(':').first,
+          ),
+    ]..sort(
+        (a, b) => (a.detail == 'USB' ? 0 : 1) - (b.detail == 'USB' ? 0 : 1),
+      );
     return [
       ...items,
       for (final uri in devices)
@@ -62,7 +64,7 @@ abstract final class MacCupsPrinters {
 
   /// Chạy lệnh hệ thống — thay được trong test.
   static Future<ProcessResult> Function(String cmd, List<String> args)
-  processRunner = (cmd, args) => Process.run(cmd, args);
+      processRunner = (cmd, args) => Process.run(cmd, args);
 
   /// Driver "Generic PostScript" có sẵn trong CUPS của macOS. macOS mới (14+) KHÔNG
   /// còn cho tạo hàng in `raw` ("Raw queues are no longer supported"), nên tạo hàng in
@@ -99,16 +101,16 @@ abstract final class MacCupsPrinters {
   }
 
   static List<String> _lpadminArgs(String name, String uri, String model) => [
-    '-p',
-    name,
-    '-E',
-    '-v',
-    uri,
-    '-m',
-    model,
-    '-o',
-    'printer-is-shared=false',
-  ];
+        '-p',
+        name,
+        '-E',
+        '-v',
+        uri,
+        '-m',
+        model,
+        '-o',
+        'printer-is-shared=false',
+      ];
 
   static Future<ProcessResult> _lpadmin(
     String name,
@@ -254,10 +256,10 @@ abstract final class MacCupsPrinters {
 
   /// URI máy in USB trong `lpinfo -v` (`direct usb://Hãng/Model?serial=...`).
   static List<String> parseLpinfo(String out) => [
-    for (final line in out.split('\n'))
-      if (RegExp(r'^\s*direct\s+usb://').hasMatch(line))
-        line.trim().split(RegExp(r'\s+'))[1],
-  ];
+        for (final line in out.split('\n'))
+          if (RegExp(r'^\s*direct\s+usb://').hasMatch(line))
+            line.trim().split(RegExp(r'\s+'))[1],
+      ];
 
   /// `usb://XPrinter/XP-80C?serial=123` → `XPrinter XP-80C`.
   static String modelOf(String uri) {
@@ -276,9 +278,8 @@ abstract final class MacCupsPrinters {
         .replaceAll(RegExp(r'^_+|_+$'), '');
     final model = clean(modelOf(uri));
     final serial = clean(Uri.tryParse(uri)?.queryParameters['serial'] ?? '');
-    final tail = serial.length > 6
-        ? serial.substring(serial.length - 6)
-        : serial;
+    final tail =
+        serial.length > 6 ? serial.substring(serial.length - 6) : serial;
     final base = model.isEmpty ? 'USB' : model;
     return '$queuePrefix$base${tail.isEmpty ? '' : '_$tail'}';
   }

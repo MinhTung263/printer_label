@@ -3,10 +3,13 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'arp_table.dart';
 import 'escpos_commands.dart';
+import 'lan_flag/lan_print_flag_gate.dart';
 import 'lan_printer_scanner.dart';
 import 'paper_status.dart';
 import 'port_queue.dart';
+import 'print_timeouts.dart';
 import 'printer_port.dart';
 
 /// Máy in LAN nhận lệnh thô qua TCP (cổng 9100 — "RAW / JetDirect"). Chạy giống
@@ -71,7 +74,7 @@ class TcpPrinterPort implements PrinterPort {
   }
 
   Future<_TcpConn> _open() async {
-    for (var attempt = 0; ; attempt++) {
+    for (var attempt = 0;; attempt++) {
       try {
         return await _TcpConn.open(host, port, connectTimeout);
       } on SocketException catch (e) {
@@ -96,13 +99,54 @@ class TcpPrinterPort implements PrinterPort {
     Uint8List data, {
     bool checkStatus = true,
     bool tsplStatus = false,
-  }) => PortQueue.run(id, () async {
+  }) =>
+      PortQueue.run(
+          id,
+          () => _gated(
+              data.length,
+              () => _sendNow(
+                    data,
+                    checkStatus: checkStatus,
+                    tsplStatus: tsplStatus,
+                  )));
+
+  /// Bật/tắt cướp cờ UDP (test tắt để khỏi mở socket thật).
+  static bool useFlagGate = true;
+
+  /// Cướp cờ UDP cùng điện thoại / Agent khác trong mạng: các máy in tuần tự 1-1
+  /// vào CÙNG máy in (khoá theo MAC nếu biết, không thì IP — khớp app di động).
+  Future<void> _gated(int bytes, Future<void> Function() job) async {
+    if (!useFlagGate) return job();
+    final mac = ArpTable.normalize((await ArpTable.read())[host]);
+    Object? error;
+    StackTrace? stack;
+    await LanPrintFlagGate.instance.run(
+      printerKey: mac ?? host,
+      imageBytes: bytes,
+      job: () async {
+        try {
+          await job();
+          return true;
+        } catch (e, st) {
+          error = e;
+          stack = st;
+          return false;
+        }
+      },
+    );
+    if (error != null) Error.throwWithStackTrace(error!, stack!);
+  }
+
+  Future<void> _sendNow(
+    Uint8List data, {
+    required bool checkStatus,
+    required bool tsplStatus,
+  }) async {
     final conn = await _open();
     try {
       if (checkStatus && !_statusUnsupported(tspl: tsplStatus)) {
-        final status = tsplStatus
-            ? await _queryTsplOn(conn)
-            : await _queryOn(conn);
+        final status =
+            tsplStatus ? await _queryTsplOn(conn) : await _queryOn(conn);
         if (status == PaperStatus.unknown) {
           _noStatusUntil[tsplStatus ? '$id#tspl' : id] = DateTime.now().add(
             noStatusFor,
@@ -117,13 +161,17 @@ class TcpPrinterPort implements PrinterPort {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
       try {
-        for (var off = 0; off < data.length; off += chunkSize) {
-          final end = off + chunkSize < data.length
-              ? off + chunkSize
-              : data.length;
-          conn.socket.add(Uint8List.sublistView(data, off, end));
-          await conn.socket.flush();
-        }
+        // Hạn chờ theo dung lượng: bill dài gửi chậm không bị cắt giữa lệnh ảnh. Quá hạn thì
+        // báo lỗi, KHÔNG tự in lại (có thể đã in dở).
+        await () async {
+          for (var off = 0; off < data.length; off += chunkSize) {
+            final end =
+                off + chunkSize < data.length ? off + chunkSize : data.length;
+            conn.socket.add(Uint8List.sublistView(data, off, end));
+            await conn.socket.flush();
+          }
+        }()
+            .timeout(PrintTimeouts.printFor(data.length));
         _dirty.remove(id);
       } catch (_) {
         _dirty.add(id);
@@ -132,34 +180,35 @@ class TcpPrinterPort implements PrinterPort {
     } finally {
       await conn.close();
     }
-  });
+  }
 
   /// Gửi [request] rồi chờ máy in trả lời (tối đa [timeout]); `null` khi không có
   /// byte nào. Dùng để dò ngôn ngữ máy in ([PrinterLanguageProbe]).
   Future<Uint8List?> exchange(
     Uint8List request, {
     Duration timeout = const Duration(milliseconds: 700),
-  }) => PortQueue.run(id, () async {
-    final conn = await _open();
-    try {
-      conn.drain();
-      conn.socket.add(request);
-      await conn.socket.flush();
-      return await conn.readAny(timeout);
-    } finally {
-      await conn.close();
-    }
-  });
+  }) =>
+      PortQueue.run(id, () async {
+        final conn = await _open();
+        try {
+          conn.drain();
+          conn.socket.add(request);
+          await conn.socket.flush();
+          return await conn.readAny(timeout);
+        } finally {
+          await conn.close();
+        }
+      });
 
   @override
   Future<PaperStatus> queryStatus() => PortQueue.run(id, () async {
-    final conn = await _open();
-    try {
-      return await _queryOn(conn);
-    } finally {
-      await conn.close();
-    }
-  });
+        final conn = await _open();
+        try {
+          return await _queryOn(conn);
+        } finally {
+          await conn.close();
+        }
+      });
 
   /// Hỏi `<ESC>!?` (máy tem TSPL) và đọc MỘT byte trạng thái.
   Future<PaperStatus> _queryTsplOn(_TcpConn conn) async {

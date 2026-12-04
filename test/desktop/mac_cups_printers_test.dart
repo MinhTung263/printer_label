@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:printer_label/desktop.dart';
 
@@ -50,4 +52,26 @@ network socket
       );
     },
   );
+
+  test('list: hàng in USB còn sót nhưng máy đã rút → không liệt kê', () async {
+    final old = MacCupsPrinters.processRunner;
+    addTearDown(() => MacCupsPrinters.processRunner = old);
+    MacCupsPrinters.processRunner = (cmd, args) async {
+      if (cmd == 'lpstat') {
+        return ProcessResult(
+            0,
+            0,
+            '''
+device for EasyPOS_A: usb://A/X?serial=1
+device for EasyPOS_B: usb://B/Y?serial=2
+device for Office: ipp://printer.local/
+''',
+            '');
+      }
+      // Chỉ máy B đang cắm.
+      return ProcessResult(0, 0, 'direct usb://B/Y?serial=2\n', '');
+    };
+    final list = await MacCupsPrinters.list();
+    expect(list.map((e) => e.address), ['cups:EasyPOS_B', 'cups:Office']);
+  });
 }

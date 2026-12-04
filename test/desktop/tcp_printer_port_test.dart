@@ -32,8 +32,8 @@ class FakeLanPrinter {
   }
 
   static Future<FakeLanPrinter> start() async => FakeLanPrinter._(
-    await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-  );
+        await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+      );
 
   final ServerSocket _server;
   final List<Uint8List> jobs = [];
@@ -50,6 +50,7 @@ class FakeLanPrinter {
 }
 
 void main() {
+  TcpPrinterPort.useFlagGate = false;
   late FakeLanPrinter printer;
   late TcpPrinterPort port;
 

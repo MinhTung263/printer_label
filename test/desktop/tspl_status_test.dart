@@ -36,8 +36,8 @@ class FakeTsplPrinter {
   }
 
   static Future<FakeTsplPrinter> start() async => FakeTsplPrinter._(
-    await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-  );
+        await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+      );
 
   final ServerSocket _server;
   final List<Uint8List> jobs = [];
@@ -60,6 +60,7 @@ Uint8List _png() {
 }
 
 void main() {
+  TcpPrinterPort.useFlagGate = false;
   late FakeTsplPrinter printer;
   late TcpPrinterPort port;
   const spec = TsplLabelSpec(widthMm: 40, heightMm: 30);
