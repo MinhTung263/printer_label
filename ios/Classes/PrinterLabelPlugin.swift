@@ -56,8 +56,9 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
         self.escPrinter = ESCPosPrinter()
         super.init()
         self.escPrinter.plugin = self
-        // Khởi tạo BLEManager sớm để CBCentralManager sẵn sàng
-        _ = BLEManager.shared
+        // KHÔNG khởi tạo BLEManager ở đây: CBCentralManager được tạo là iOS hiện ngay
+        // hộp thoại xin quyền Bluetooth lúc mở app (splash). BLEManager.shared là
+        // `static let` nên tự khởi tạo lười ở lần dùng đầu tiên (quét / nối máy in).
     }
 
     public static func register(with registrar: FlutterPluginRegistrar) {
