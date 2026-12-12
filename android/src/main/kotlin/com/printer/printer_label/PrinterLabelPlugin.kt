@@ -44,7 +44,38 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
     internal var activity: Activity? = null
     internal var activityBinding: ActivityPluginBinding? = null
     internal val bluetoothManager = BluetoothPrinterManager(this)
-    internal var permissionCallback: ((Boolean) -> Unit)? = null
+
+    /** Kết quả một lần xin quyền runtime. */
+    internal enum class PermissionOutcome {
+        GRANTED,
+        /** OS trả về bị từ chối. */
+        DENIED,
+        /** Không có kết quả từ OS: bị yêu cầu mới thay thế, Activity bị huỷ hoặc OS huỷ hộp thoại. */
+        CANCELLED,
+    }
+
+    /**
+     * Callback của lần xin quyền đang chờ (chỉ 1 slot vì cùng requestCode). Không gán trực tiếp:
+     * dùng [beginPermissionRequest] để callback cũ luôn được hoàn tất (CANCELLED) thay vì bị bỏ rơi.
+     */
+    private var permissionCallback: ((PermissionOutcome) -> Unit)? = null
+
+    internal val hasPendingPermissionRequest: Boolean
+        get() = permissionCallback != null
+
+    /** Đăng ký callback cho lần xin quyền mới; callback trước đó (nếu còn) được hoàn tất CANCELLED. */
+    internal fun beginPermissionRequest(callback: (PermissionOutcome) -> Unit) {
+        val previous = permissionCallback
+        permissionCallback = callback
+        previous?.invoke(PermissionOutcome.CANCELLED)
+    }
+
+    /** Hoàn tất CANCELLED cho callback đang chờ (Activity bị huỷ, không bao giờ có kết quả). */
+    internal fun cancelPendingPermissionRequest() {
+        val previous = permissionCallback ?: return
+        permissionCallback = null
+        previous.invoke(PermissionOutcome.CANCELLED)
+    }
 
     private lateinit var channel: MethodChannel
     private lateinit var scanEventChannel: EventChannel
@@ -368,6 +399,9 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
         activityBinding?.removeRequestPermissionsResultListener(this)
         this.activity = null
         this.activityBinding = null
+        // Activity huỷ hẳn (không phải xoay màn hình): kết quả xin quyền sẽ không bao giờ về,
+        // hoàn tất callback đang chờ để caller không treo.
+        cancelPendingPermissionRequest()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -384,12 +418,12 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
         if (Build.VERSION.SDK_INT < 33 || act == null ||
             act.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED ||
-            permissionCallback != null
+            hasPendingPermissionRequest
         ) {
             then()
             return
         }
-        permissionCallback = { then() }
+        beginPermissionRequest { then() }
         act.requestPermissions(
             arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
             REQUEST_PERMISSIONS_CODE,
@@ -402,9 +436,15 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
         grantResults: IntArray
     ): Boolean {
         if (requestCode == REQUEST_PERMISSIONS_CODE) {
-            val allGranted = grantResults.isNotEmpty() && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
-            permissionCallback?.invoke(allGranted)
+            // grantResults rỗng = OS huỷ tương tác (không phải người dùng từ chối).
+            val outcome = when {
+                grantResults.isEmpty() -> PermissionOutcome.CANCELLED
+                grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED } -> PermissionOutcome.GRANTED
+                else -> PermissionOutcome.DENIED
+            }
+            val callback = permissionCallback
             permissionCallback = null
+            callback?.invoke(outcome)
             return true
         }
         return false

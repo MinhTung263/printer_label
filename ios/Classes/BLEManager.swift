@@ -36,6 +36,9 @@ final class BLEManager: NSObject {
     /// Lượt quét do chính cơ chế trên bật (không phải người dùng bấm quét).
     private var discoveryScanOwned = false
 
+    /// Đang chờ CoreBluetooth báo trạng thái đầu tiên (xem [whenStateKnown]).
+    private var stateWaiters: [(Bool) -> Void] = []
+
     /// Thực thi [body] khi đang giữ stateLock.
     private func withState<T>(_ body: () -> T) -> T {
         stateLock.lock()
@@ -162,6 +165,59 @@ final class BLEManager: NSObject {
         )
     }
 
+    // MARK: - Trạng thái Bluetooth
+
+    /// Gọi [completion] (main thread) với "Bluetooth đang bật" khi CoreBluetooth ĐÃ biết trạng thái.
+    /// Ngay sau khi tạo CBCentralManager trạng thái là `.unknown` vài trăm ms — đọc lúc đó sẽ báo
+    /// nhầm "Bluetooth đang tắt". Chờ tối đa [timeout] giây rồi trả theo trạng thái hiện có.
+    func whenStateKnown(timeout: TimeInterval = 1.5, _ completion: @escaping (Bool) -> Void) {
+        let state = centralManager.state
+        if state != .unknown && state != .resetting {
+            onMain { completion(state == .poweredOn) }
+            return
+        }
+        withState { stateWaiters.append(completion) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.flushStateWaiters()
+        }
+    }
+
+    private func flushStateWaiters() {
+        let waiters = withState { () -> [(Bool) -> Void] in
+            let w = stateWaiters
+            stateWaiters.removeAll()
+            return w
+        }
+        guard !waiters.isEmpty else { return }
+        let enabled = centralManager.state == .poweredOn
+        onMain { waiters.forEach { $0(enabled) } }
+    }
+
+    /// Báo cho Dart (qua lỗi của scan stream) rằng không quét được vì Bluetooth tắt / không có quyền /
+    /// không hỗ trợ — trước đây quét im lặng không làm gì, UI quay tới hết timeout 15s.
+    /// Trả `true` nếu đã báo lỗi (lượt quét kết thúc).
+    @discardableResult
+    private func failScanIfUnavailable(_ state: CBManagerState) -> Bool {
+        let code: String
+        let message: String
+        switch state {
+        case .poweredOff:
+            code = "BT_OFF"; message = "Bluetooth is powered off"
+        case .unauthorized:
+            code = "BT_UNAUTHORIZED"; message = "Bluetooth permission denied"
+        case .unsupported:
+            code = "BT_UNSUPPORTED"; message = "Bluetooth LE is not supported on this device"
+        default:
+            // .unknown / .resetting: chờ centralManagerDidUpdateState; .poweredOn: quét bình thường.
+            return false
+        }
+        isScanning = false
+        onMain { [weak self] in
+            self?.scanEventSink?(FlutterError(code: code, message: message, details: nil))
+        }
+        return true
+    }
+
     // MARK: - Scan
     func startScan() {
         guard !isScanning else { return }
@@ -169,7 +225,12 @@ final class BLEManager: NSObject {
         withState {
             discoveredPeripherals = discoveredPeripherals.filter { connectedPeripherals[$0.key] != nil }
         }
-        guard centralManager.state == .poweredOn else { return }
+        // Chưa poweredOn: tắt / không quyền / không hỗ trợ -> báo lỗi ngay; `.unknown` (vừa tạo
+        // central manager) -> quét sẽ bắt đầu (hoặc báo lỗi) ở centralManagerDidUpdateState.
+        guard centralManager.state == .poweredOn else {
+            failScanIfUnavailable(centralManager.state)
+            return
+        }
         centralManager.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
@@ -567,10 +628,15 @@ extension BLEManager: CBCentralManagerDelegate {
             if isScanning { centralManager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]) }
         case .unauthorized:
             print("[BLEManager] Bluetooth permission denied. Add NSBluetoothAlwaysUsageDescription to Info.plist.")
+            if isScanning { failScanIfUnavailable(central.state) }
         case .poweredOff:
             print("[BLEManager] Bluetooth is powered off.")
+            if isScanning { failScanIfUnavailable(central.state) }
+        case .unsupported:
+            if isScanning { failScanIfUnavailable(central.state) }
         default: break
         }
+        if central.state != .unknown && central.state != .resetting { flushStateWaiters() }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
