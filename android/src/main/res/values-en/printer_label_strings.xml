@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="printer_label_permission_title">Permission required</string>
+    <string name="printer_label_permission_close">Close</string>
+    <string name="printer_label_permission_open_settings">Open Settings</string>
+    <string name="printer_label_permission_connect_message">The app needs the Nearby devices (Bluetooth) permission to connect to the printer. Please enable it under Permissions on the next settings screen.</string>
+    <string name="printer_label_permission_scan_message">The app needs the Nearby devices (Bluetooth) permission to find printers. Please enable it under Permissions on the next settings screen.</string>
+    <string name="printer_label_permission_scan_location_message">The app needs the Location permission to scan for Bluetooth printers. Please enable it under Permissions on the next settings screen.</string>
+    <string name="printer_label_location_service_title">Turn on Location (GPS)</string>
+    <string name="printer_label_location_service_message">To scan for nearby Bluetooth devices, please turn on location services (GPS).</string>
+    <string name="printer_label_location_service_enable">Turn on GPS</string>
+</resources>

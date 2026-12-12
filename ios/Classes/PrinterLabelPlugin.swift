@@ -385,7 +385,8 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
             }
 
         case "bluetooth_enabled":
-            result(BLEManager.shared.isBluetoothEnabled)
+            // Chờ CoreBluetooth biết trạng thái: lần đầu chạm BLEManager.shared state còn `.unknown`.
+            BLEManager.shared.whenStateKnown { enabled in result(enabled) }
 
         case "getPlatformVersion":
             result("iOS " + UIDevice.current.systemVersion)

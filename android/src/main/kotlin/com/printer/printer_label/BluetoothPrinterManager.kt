@@ -565,18 +565,13 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
         return true
     }
 
+    /**
+     * Quyền quét Bluetooth. Android 12+ (API 31): chỉ cần BLUETOOTH_SCAN + BLUETOOTH_CONNECT — app khai
+     * BLUETOOTH_SCAN với `neverForLocation` (không suy ra vị trí từ kết quả quét) nên KHÔNG đòi Vị trí,
+     * khớp PermissionMapper phía Dart. Android ≤ 11: quét BT vẫn bắt buộc quyền Vị trí.
+     */
     internal fun hasScanPermission(): Boolean {
         val context = plugin.mContext ?: return false
-        val fineLocationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
-            context,
-            android.Manifest.permission.ACCESS_FINE_LOCATION
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        val coarseLocationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
-            context,
-            android.Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        val locationOk = fineLocationGranted || coarseLocationGranted
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val connectGranted = androidx.core.content.ContextCompat.checkSelfPermission(
                 context,
@@ -586,9 +581,17 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                 context,
                 android.Manifest.permission.BLUETOOTH_SCAN
             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            return connectGranted && scanGranted && locationOk
+            return connectGranted && scanGranted
         }
-        return locationOk
+        val fineLocationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val coarseLocationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        return fineLocationGranted || coarseLocationGranted
     }
 
     internal fun openAppSettings() {
@@ -675,7 +678,7 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                     ).apply {
                         bottomMargin = dp(12)
                     }
-                    text = "Cần cấp quyền truy cập"
+                    text = context.getString(R.string.printer_label_permission_title)
                     textAlignment = android.view.View.TEXT_ALIGNMENT_CENTER
                     textSize = 19f
                     setTextColor(android.graphics.Color.parseColor("#1E293B"))
@@ -712,7 +715,7 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                     layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                         rightMargin = dp(8)
                     }
-                    text = "Đóng"
+                    text = context.getString(R.string.printer_label_permission_close)
                     textSize = 14f
                     isAllCaps = false
                     setTextColor(android.graphics.Color.parseColor("#64748B"))
@@ -726,7 +729,7 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                     layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                         leftMargin = dp(8)
                     }
-                    text = "Đến Cài đặt"
+                    text = context.getString(R.string.printer_label_permission_open_settings)
                     textSize = 14f
                     isAllCaps = false
                     setTextColor(android.graphics.Color.WHITE)
@@ -792,15 +795,17 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             return
         }
 
-        plugin.permissionCallback = { granted ->
-            if (granted) {
-                callback(true)
-            } else {
-                val msg = "Ứng dụng cần quyền thiết bị Bluetooth ở gần để kết nối máy in. Vui lòng bật quyền tại mục Quyền (Permissions) ở trang cài đặt tiếp theo."
-                showPermissionDialog(msg) {
-                    openAppSettings()
+        plugin.beginPermissionRequest { outcome ->
+            when (outcome) {
+                PrinterLabelPlugin.PermissionOutcome.GRANTED -> callback(true)
+                PrinterLabelPlugin.PermissionOutcome.DENIED -> {
+                    showPermissionDialog(activity.getString(R.string.printer_label_permission_connect_message)) {
+                        openAppSettings()
+                    }
+                    callback(false)
                 }
-                callback(false)
+                // Bị thay thế / Activity huỷ: không có quyết định của người dùng -> không hiện dialog Cài đặt.
+                PrinterLabelPlugin.PermissionOutcome.CANCELLED -> callback(false)
             }
         }
 
@@ -823,12 +828,11 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             return
         }
 
+        // Android 12+: không xin Vị trí (BLUETOOTH_SCAN khai neverForLocation) — xem [hasScanPermission].
         val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
                 android.Manifest.permission.BLUETOOTH_CONNECT,
-                android.Manifest.permission.BLUETOOTH_SCAN,
-                android.Manifest.permission.ACCESS_FINE_LOCATION,
-                android.Manifest.permission.ACCESS_COARSE_LOCATION
+                android.Manifest.permission.BLUETOOTH_SCAN
             )
         } else {
             arrayOf(
@@ -837,19 +841,21 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             )
         }
 
-        plugin.permissionCallback = { granted ->
-            if (granted) {
-                callback(true)
-            } else {
-                val msg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    "Ứng dụng cần quyền thiết bị Bluetooth ở gần và quyền Vị trí để tìm kiếm máy in. Vui lòng bật cả hai quyền tại mục Quyền (Permissions) ở trang cài đặt tiếp theo."
-                } else {
-                    "Ứng dụng cần quyền Vị trí để quét tìm máy in Bluetooth. Vui lòng bật quyền tại mục Quyền (Permissions) ở trang cài đặt tiếp theo."
+        plugin.beginPermissionRequest { outcome ->
+            when (outcome) {
+                PrinterLabelPlugin.PermissionOutcome.GRANTED -> callback(true)
+                PrinterLabelPlugin.PermissionOutcome.DENIED -> {
+                    val msgRes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        R.string.printer_label_permission_scan_message
+                    } else {
+                        R.string.printer_label_permission_scan_location_message
+                    }
+                    showPermissionDialog(activity.getString(msgRes)) {
+                        openAppSettings()
+                    }
+                    callback(false)
                 }
-                showPermissionDialog(msg) {
-                    openAppSettings()
-                }
-                callback(false)
+                PrinterLabelPlugin.PermissionOutcome.CANCELLED -> callback(false)
             }
         }
 
@@ -872,14 +878,14 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
         currentActivity.runOnUiThread {
             try {
                 val builder = android.app.AlertDialog.Builder(currentActivity)
-                builder.setTitle("Yêu cầu bật Vị trí (GPS)")
-                builder.setMessage("Để quét tìm các thiết bị Bluetooth xung quanh, vui lòng bật dịch vụ định vị (GPS).")
-                builder.setPositiveButton("Bật GPS") { dialog, _ ->
+                builder.setTitle(R.string.printer_label_location_service_title)
+                builder.setMessage(R.string.printer_label_location_service_message)
+                builder.setPositiveButton(R.string.printer_label_location_service_enable) { dialog, _ ->
                     dialog.dismiss()
                     val intent = Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)
                     currentActivity.startActivity(intent)
                 }
-                builder.setNegativeButton("Đóng") { dialog, _ ->
+                builder.setNegativeButton(R.string.printer_label_permission_close) { dialog, _ ->
                     dialog.dismiss()
                 }
                 val dialog = builder.create()
@@ -919,6 +925,9 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
 
     companion object {
         internal const val REQUEST_ENABLE_BT = 1001
+
+        /** Thời gian tối đa luồng in chờ người dùng trả lời hộp thoại quyền Bluetooth ([autoConnectBuiltInSync]). */
+        private const val AUTO_CONNECT_PERMISSION_WAIT_MS = 30_000L
 
         /** Từ khóa tên máy in, khớp ở bất kỳ đâu trong tên (giống iOS). */
         private val PRINTER_NAME_KEYWORDS = listOf(
@@ -1001,16 +1010,22 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
             return false
         }
 
-        val latchPermission = java.util.concurrent.CountDownLatch(1)
-        var hasPermission = false
-        Handler(Looper.getMainLooper()).post {
-            requestConnectPermissions { granted ->
-                hasPermission = granted
-                latchPermission.countDown()
+        if (!hasConnectPermission()) {
+            // Chờ trên main thread sẽ tự khoá (callback cần main thread) -> chỉ kiểm tra im lặng.
+            if (Looper.myLooper() == Looper.getMainLooper()) return false
+            val latchPermission = java.util.concurrent.CountDownLatch(1)
+            val hasPermission = java.util.concurrent.atomic.AtomicBoolean(false)
+            Handler(Looper.getMainLooper()).post {
+                requestConnectPermissions { granted ->
+                    hasPermission.set(granted)
+                    latchPermission.countDown()
+                }
             }
+            // Có giới hạn: người dùng bỏ mặc hộp thoại / callback không về thì không treo luồng in mãi.
+            // Hết hạn thì coi như chưa có quyền; callback về muộn chỉ ghi vào biến cục bộ, vô hại.
+            val completed = latchPermission.await(AUTO_CONNECT_PERMISSION_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!completed || !hasPermission.get()) return false
         }
-        latchPermission.await()
-        if (!hasPermission) return false
 
         // 1. Kiểm tra xem đã có kết nối nào đến máy in tích hợp hoạt động chưa
         val hasBuiltInConn = plugin.connections.entries.any { 

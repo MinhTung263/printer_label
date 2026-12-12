@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chuỗi hiển thị của plugin printer_label. Mặc định tiếng Việt (ngôn ngữ chính của app);
+     values-en / values-vi ghi đè theo ngôn ngữ máy. Tiền tố printer_label_ để không đụng tài nguyên của app. -->
+<resources>
+    <string name="printer_label_permission_title">Cần cấp quyền truy cập</string>
+    <string name="printer_label_permission_close">Đóng</string>
+    <string name="printer_label_permission_open_settings">Đến Cài đặt</string>
+    <string name="printer_label_permission_connect_message">Ứng dụng cần quyền Thiết bị ở gần (Bluetooth) để kết nối máy in. Vui lòng bật quyền tại mục Quyền ở trang cài đặt tiếp theo.</string>
+    <string name="printer_label_permission_scan_message">Ứng dụng cần quyền Thiết bị ở gần (Bluetooth) để tìm máy in. Vui lòng bật quyền tại mục Quyền ở trang cài đặt tiếp theo.</string>
+    <string name="printer_label_permission_scan_location_message">Ứng dụng cần quyền Vị trí để quét tìm máy in Bluetooth. Vui lòng bật quyền tại mục Quyền ở trang cài đặt tiếp theo.</string>
+    <string name="printer_label_location_service_title">Yêu cầu bật Vị trí (GPS)</string>
+    <string name="printer_label_location_service_message">Để quét tìm các thiết bị Bluetooth xung quanh, vui lòng bật dịch vụ định vị (GPS).</string>
+    <string name="printer_label_location_service_enable">Bật GPS</string>
+</resources>
