@@ -97,4 +97,23 @@ class RasterBinarizerTest {
         assertTrue(r.bits.all { it == 0.toByte() })
         assertEquals(4, calls) // 200 dòng / 64 = 4 dải
     }
+
+    @Test
+    fun contentRange_trimsBlankEdgesAndKeepsMargin() {
+        val blank = BooleanArray(100) { it < 30 || it >= 80 } // nội dung ở dòng 30..79
+        assertEquals(26 to 88, RasterBinarizer.contentRange(blank, keepTop = 4, keepBottom = 8))
+        assertEquals(30 to 80, RasterBinarizer.contentRange(blank, keepTop = 0, keepBottom = 0))
+    }
+
+    @Test
+    fun contentRange_marginClampedToImage() {
+        val blank = BooleanArray(10) { it != 5 } // nội dung ở dòng 5
+        assertEquals(0 to 10, RasterBinarizer.contentRange(blank, keepTop = 50, keepBottom = 50))
+    }
+
+    @Test
+    fun contentRange_blankOrEmptyImageKept() {
+        assertEquals(0 to 20, RasterBinarizer.contentRange(BooleanArray(20) { true }, 4, 8))
+        assertEquals(0 to 0, RasterBinarizer.contentRange(BooleanArray(0), 4, 8))
+    }
 }

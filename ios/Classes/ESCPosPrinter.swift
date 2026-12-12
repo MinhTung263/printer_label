@@ -166,7 +166,9 @@ final class ESCPosPrinter {
         out.append(contentsOf: [0x1B, 0x40])              // ESC @  — initialize
         out.append(contentsOf: [0x1B, 0x61, 0x01])        // ESC a 1 — căn giữa
         out.append(rasterBytes)                            // GS v 0 — ảnh raster (một lệnh duy nhất)
-        out.append(contentsOf: [0x0A, 0x0A, 0x0A, 0x0A, 0x0A]) // feed 5 dòng
+        // Đẩy giấy trước khi cắt: `GS V 66 n` đã tự đẩy tới dao cắt nên chỉ thêm 2 dòng
+        // (trước đây 5 dòng ~19mm làm cuối phiếu thừa nhiều giấy trắng). iOS chỉ in máy in ngoài.
+        out.append(contentsOf: [0x0A, 0x0A])
         out.append(contentsOf: [0x1D, 0x56, 0x42, 0x01])  // GS V 66 1 — cắt giấy
 
         completion(out)
@@ -282,12 +284,21 @@ final class ESCPosPrinter {
         // ĐANG TẮT (Int.max): máy in cầm tay BT 58mm KHÔNG đẩy giấy đúng theo `ESC J`
         // -> mất khoảng trắng giữa các dòng, chữ in đè lên nhau. Khớp Android.
         let blankFeedMinRows = Int.max
+        // Bỏ lề TRẮNG ở đầu / cuối ảnh để cắt sát nội dung (iOS chỉ in máy in ngoài có dao
+        // cắt). Khớp Android: chừa lại 4 dòng phía trên, 8 dòng phía dưới.
+        var startRow = 0
+        var endRow = height
+        if let first = blankRow.firstIndex(of: false),
+           let last = blankRow.lastIndex(of: false) {
+            startRow = max(0, first - 4)
+            endRow = min(height, last + 1 + 8)
+        }
         var data = Data(capacity: bitCount + (height / maxBand + 2) * 8)
-        var y = 0
-        while y < height {
+        var y = startRow
+        while y < endRow {
             if blankRow[y] {
                 var run = 0
-                while y + run < height && blankRow[y + run] { run += 1 }
+                while y + run < endRow && blankRow[y + run] { run += 1 }
                 if run >= blankFeedMinRows {
                     var left = run
                     while left > 0 {
@@ -300,10 +311,10 @@ final class ESCPosPrinter {
                 }
             }
             var rows = 0
-            while y + rows < height && rows < maxBand {
+            while y + rows < endRow && rows < maxBand {
                 if blankRow[y + rows] {
                     var run = 0
-                    while y + rows + run < height && blankRow[y + rows + run] { run += 1 }
+                    while y + rows + run < endRow && blankRow[y + rows + run] { run += 1 }
                     if run >= blankFeedMinRows { break }
                     rows += min(run, maxBand - rows)
                 } else {

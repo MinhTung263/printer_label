@@ -24,6 +24,18 @@ internal object RasterBinarizer {
     )
 
     /**
+     * Khoảng dòng `[start, end)` cần in: bỏ các dòng TRẮNG ở đầu và cuối ảnh (lề trắng của khung HTML
+     * hoá đơn), chừa lại [keepTop] dòng phía trên nội dung đầu tiên và [keepBottom] dòng phía dưới nội
+     * dung cuối cùng. Ảnh rỗng hoặc toàn trắng ⇒ giữ nguyên `[0, size)`.
+     */
+    fun contentRange(blankRow: BooleanArray, keepTop: Int, keepBottom: Int): Pair<Int, Int> {
+        val first = blankRow.indexOfFirst { !it }
+        if (first < 0) return 0 to blankRow.size
+        val last = blankRow.indexOfLast { !it }
+        return maxOf(0, first - keepTop) to minOf(blankRow.size, last + 1 + keepBottom)
+    }
+
+    /**
      * [readRows] điền [rowCount] dòng ARGB bắt đầu từ dòng [startRow] vào `buffer[0 until rowCount * width]`
      * (dòng sau nối liền dòng trước) — với `Bitmap` là `getPixels(buffer, 0, width, 0, startRow, width, rowCount)`.
      */

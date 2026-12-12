@@ -26,6 +26,22 @@ class PrinterThermal {
          * đè lên nhau. Chỉ bật lại khi có cơ chế bật theo từng máy in đã kiểm chứng.
          */
         private const val BLANK_FEED_MIN_ROWS = Int.MAX_VALUE
+        /**
+         * Số dòng LF đẩy giấy sau ảnh hoá đơn, trước lệnh cắt `GS V 66 1`.
+         * - Máy in ngoài: `GS V 66 n` đã tự đẩy giấy tới dao cắt rồi mới cắt, nên chỉ cần ít dòng
+         *   (trước đây 5 dòng ~19mm làm cuối phiếu thừa nhiều giấy trắng).
+         * - Máy in tích hợp (máy cầm tay, xé giấy bằng răng cưa, KHÔNG có dao cắt): lệnh cắt bị bỏ qua,
+         *   chỉ LF đẩy nội dung qua răng cưa -> giữ nguyên 5 dòng để không xé vào dòng cuối.
+         */
+        private const val FEED_LINES_BEFORE_CUT = 2
+        private const val FEED_LINES_BUILT_IN = 5
+        /**
+         * Máy in ngoài (có dao cắt): bỏ lề TRẮNG ở đầu / cuối ảnh hoá đơn để cắt sát nội dung, chỉ chừa
+         * lại ngần này dòng (1 dòng = 1 chấm ≈ 0,125mm ở 203dpi). Máy in tích hợp giữ nguyên ảnh vì
+         * phần trắng cuối giúp đẩy dòng cuối qua răng cưa xé giấy.
+         */
+        private const val EDGE_KEEP_TOP_ROWS = 4
+        private const val EDGE_KEEP_BOTTOM_ROWS = 8
         /** Máy in Bluetooth ngoài: kích thước mỗi gói gửi. */
         private const val BT_CHUNK_SIZE = 120
         /** Máy in Bluetooth ngoài: tốc độ gửi tối đa (byte/giây) — xem vòng gửi BT. */
@@ -527,7 +543,11 @@ class PrinterThermal {
                 // Dựng dữ liệu ảnh thô (GS v 0) sử dụng bộ nhị phân hóa chất lượng cao (threshold 200) để giữ nguyên chất lượng ảnh gốc của Flutter
                 // Máy in tích hợp: làm rõ nét mảnh 1 chấm (xem ThinStrokeBooster). Máy in
                 // ngoài (LAN/USB/Bluetooth) giữ nguyên ảnh như trước.
-                val rasterBytes = getEscPosRasterBytes(bitmap, boostThinStrokes = isTargetBuiltIn)
+                val rasterBytes = getEscPosRasterBytes(
+                    bitmap,
+                    boostThinStrokes = isTargetBuiltIn,
+                    trimBlankEdges = !isTargetBuiltIn
+                )
                 bitmap.recycle()
 
                 val stream = java.io.ByteArrayOutputStream()
@@ -541,10 +561,12 @@ class PrinterThermal {
                 // 3. Write raster image data
                 stream.write(rasterBytes)
                 
-                // 4. Feed 5 lines (LF)
-                stream.write(byteArrayOf(0x0A, 0x0A, 0x0A, 0x0A, 0x0A))
+                // 4. Đẩy giấy (LF) trước khi cắt — xem FEED_LINES_BEFORE_CUT / FEED_LINES_BUILT_IN
+                repeat(if (isTargetBuiltIn) FEED_LINES_BUILT_IN else FEED_LINES_BEFORE_CUT) {
+                    stream.write(0x0A)
+                }
                 
-                // 5. Cut paper (GS V 66 1)
+                // 5. Cut paper (GS V 66 1): đẩy giấy tới vị trí dao cắt rồi cắt
                 stream.write(byteArrayOf(0x1D, 0x56, 0x42, 0x01))
                 
                 val oneCopy = stream.toByteArray()
@@ -691,7 +713,11 @@ class PrinterThermal {
         }
     }
 
-    private fun getEscPosRasterBytes(bitmap: Bitmap, boostThinStrokes: Boolean = false): ByteArray {
+    private fun getEscPosRasterBytes(
+        bitmap: Bitmap,
+        boostThinStrokes: Boolean = false,
+        trimBlankEdges: Boolean = false
+    ): ByteArray {
         val width = bitmap.width
         val height = bitmap.height
         val widthBytes = (width + 7) / 8
@@ -718,12 +744,18 @@ class PrinterThermal {
         //    nhanh hơn in raster trắng, và dữ liệu nhỏ hơn hẳn -> máy in Bluetooth (gửi
         //    theo gói nhỏ có nghỉ) nhận xong sớm hơn. Khoảng trắng ngắn (giữa các dòng
         //    chữ) vẫn để trong raster để giữ nguyên bố cục.
+        // Vùng in thực sự: bỏ dòng trắng đầu / cuối nếu [trimBlankEdges] (xem EDGE_KEEP_*).
+        val (startRow, endRow) = if (trimBlankEdges) {
+            RasterBinarizer.contentRange(blankRow, EDGE_KEEP_TOP_ROWS, EDGE_KEEP_BOTTOM_ROWS)
+        } else {
+            0 to height
+        }
         val out = java.io.ByteArrayOutputStream(bits.size + (height / 128 + 2) * 8)
-        var y = 0
-        while (y < height) {
+        var y = startRow
+        while (y < endRow) {
             if (blankRow[y]) {
                 var run = 0
-                while (y + run < height && blankRow[y + run]) run++
+                while (y + run < endRow && blankRow[y + run]) run++
                 if (run >= BLANK_FEED_MIN_ROWS) {
                     var left = run
                     while (left > 0) {
@@ -737,10 +769,10 @@ class PrinterThermal {
             }
             // Gom các dòng tới khi gặp đoạn trắng dài hoặc đủ 128 dòng.
             var rows = 0
-            while (y + rows < height && rows < 128) {
+            while (y + rows < endRow && rows < 128) {
                 if (blankRow[y + rows]) {
                     var run = 0
-                    while (y + rows + run < height && blankRow[y + rows + run]) run++
+                    while (y + rows + run < endRow && blankRow[y + rows + run]) run++
                     if (run >= BLANK_FEED_MIN_ROWS) break
                     rows += Math.min(run, 128 - rows)
                 } else {
