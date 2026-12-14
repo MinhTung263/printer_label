@@ -1838,6 +1838,9 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
                     scaledBitmap.recycle()
                 }
                 bitmap.recycle()
+                // Nhị phân trước theo ngưỡng 200 (như luồng ESC): chữ anti-alias có viền
+                // xám, để SDK tự Threshold (~128) sẽ mất viền -> nét mảnh, mờ.
+                blackenForThermal(shifted)
 
                 // Tuần tự hóa việc gửi TRÊN CÙNG máy này (khóa theo connection), khớp
                 // với cơ chế khóa của luồng ESC. Các máy khác dùng khóa khác nên vẫn
@@ -1847,6 +1850,8 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
                         .gapMm(gapWidth, gapHeight)
                         .reference(0, 0)
                         .direction(0)
+                        // Độ đậm 0-15: không đặt thì máy dùng mặc định (thường thấp) -> tem mờ.
+                        .density(LABEL_DENSITY)
                     if (useHome) {
                         // Dò khe decal để canh lại đầu tem, xóa sai số đẩy giấy tích lũy.
                         printer.home()
