@@ -1,3 +1,5 @@
+import 'lan_address.dart';
+
 /// Cấu hình mạng máy in tự khai báo qua gói `XP0001FOUND` (trả lời cho `XP0001FIND`,
 /// UDP cổng 9000). Xprinter, PDIT và các máy cùng firmware trả lời gói này.
 class LanPrinterNetInfo {
@@ -10,17 +12,24 @@ class LanPrinterNetInfo {
   /// `true` nếu máy in đang nhận IP qua DHCP.
   final bool dhcp;
 
+  /// Cổng in TCP (RAW/JetDirect), mặc định `9100`.
+  final int port;
+
   const LanPrinterNetInfo({
     required this.mac,
     required this.ip,
     required this.mask,
     required this.gateway,
     required this.dhcp,
+    this.port = LanAddress.defaultPort,
   });
+
+  /// Địa chỉ chuẩn (`ip` khi port 9100, ngược lại `ip:port`).
+  String get address => LanAddress.format(ip, port: port);
 
   @override
   String toString() =>
-      'LanPrinterNetInfo(mac: $mac, ip: $ip, mask: $mask, gateway: $gateway, dhcp: $dhcp)';
+      'LanPrinterNetInfo(mac: $mac, ip: $ip, port: $port, mask: $mask, gateway: $gateway, dhcp: $dhcp)';
 }
 
 enum LanIpChangeStatus {

@@ -336,7 +336,8 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
                 return
             }
 
-            LANPrinterManager.shared.send(data: payload, to: ip) { ok, err in
+            let portArg = (args["port"] as? Int).flatMap { $0 >= 1 && $0 <= 65535 ? UInt16($0) : nil } ?? 9100
+            LANPrinterManager.shared.send(data: payload, to: ip, port: portArg) { ok, err in
                 if !ok {
                     print("[PrinterLabelPlugin] ❌ identify_lan_printer failed for \(ip): \(err?.localizedDescription ?? "unknown")")
                 } else {
@@ -621,8 +622,9 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
     }
 
     private func connectLAN(ip: String, result: @escaping FlutterResult) {
-        // Use LANPrinterManager to create/maintain a connection per IP
-        LANPrinterManager.shared.connect(ip: ip, port: 9100) { success in
+        // Hỗ trợ cả "192.168.1.50" (mặc định 9100) lẫn "192.168.1.50:9101"
+        let ep = LANPrinterManager.parseEndpoint(ip)
+        LANPrinterManager.shared.connect(ip: ep.host, port: ep.port) { success in
             result(success)
         }
     }

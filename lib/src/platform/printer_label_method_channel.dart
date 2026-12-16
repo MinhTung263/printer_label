@@ -510,6 +510,7 @@ class MethodChannelPrinterLabel extends PrinterLabelPlatform {
         'gateway': map['gateway']?.toString() ?? '',
         'name': map['name']?.toString() ?? '',
         'dhcp': map['dhcp']?.toString() ?? 'false',
+        if (map['port'] != null) 'port': map['port'].toString(),
       };
     }).toList();
   }

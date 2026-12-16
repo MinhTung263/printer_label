@@ -8,6 +8,7 @@ export 'src/desktop/printer_language_probe.dart'
 // Export models
 export 'src/models/barcode_model.dart';
 export 'src/models/bluetooth_device_model.dart';
+export 'src/models/lan_address.dart';
 export 'src/models/lan_device_model.dart';
 export 'src/models/lan_quality.dart';
 export 'src/models/lan_ip_change_result.dart';

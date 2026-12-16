@@ -1,6 +1,7 @@
 export 'barcode_model.dart';
 export 'device_id.dart';
 export 'bluetooth_device_model.dart';
+export 'lan_address.dart';
 export 'lan_device_model.dart';
 export 'lan_quality.dart';
 export 'lan_ip_change_result.dart';

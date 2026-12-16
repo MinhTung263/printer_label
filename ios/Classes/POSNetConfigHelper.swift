@@ -308,6 +308,8 @@ class POSNetConfigHelper {
                         let gwBytes = count >= 31 ? Array(recvBuf[27..<31]) : []
                         let gwStr = gwBytes.isEmpty ? "" : gwBytes.map { "\($0)" }.joined(separator: ".")
 
+                        let rawPort = count >= 33 ? (Int(recvBuf[31]) | (Int(recvBuf[32]) << 8)) : 9100
+                        let portVal = (rawPort >= 1 && rawPort <= 65535) ? rawPort : 9100
                         let dhcp = count >= 34 ? (recvBuf[33] == 1) : false
 
                         if !macStr.isEmpty && !ipStr.isEmpty && !seenMacs.contains(macStr.uppercased()) {
@@ -318,9 +320,10 @@ class POSNetConfigHelper {
                                 "ip": ipStr,
                                 "mask": maskStr,
                                 "gateway": gwStr,
+                                "port": portVal,
                                 "dhcp": dhcp
                             ])
-                            print("[POSNetConfig] 🔍 Tìm thấy qua UDP: ip=\(ipStr) mac=\(macStr)")
+                            print("[POSNetConfig] 🔍 Tìm thấy qua UDP: ip=\(ipStr):\(portVal) mac=\(macStr)")
                         }
                     }
                 }

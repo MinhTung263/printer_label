@@ -554,21 +554,32 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                                 acquire()
                             }
                     }.getOrNull()
-                    // Callback của SDK chạy trên thread khác.
-                    val devices = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any>>())
+                    // Callback của SDK chạy trên thread khác. `UdpDevice` của SDK không có trường
+                    // `port`, nên chạy song song một socket UDP `XP0001FIND` để đọc byte [31..32]
+                    // (cổng in little-endian) ngay trong cùng cửa sổ MulticastLock.
+                    val byMac = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, Any>>()
+                    val portByMac = java.util.concurrent.ConcurrentHashMap<String, Int>()
                     val lastAddAt = java.util.concurrent.atomic.AtomicLong(0L)
                     net.posprinter.POSPrinter.searchNetDevice { udpDevice ->
                         if (udpDevice != null) {
-                            val map = mapOf(
-                                "mac" to udpDevice.macStr,
-                                "ip" to udpDevice.ipStr,
-                                "mask" to udpDevice.maskStr,
-                                "gateway" to udpDevice.gatewayStr,
+                            val mac = udpDevice.macStr?.uppercase() ?: ""
+                            val map = mutableMapOf<String, Any>(
+                                "mac" to (udpDevice.macStr ?: ""),
+                                "ip" to (udpDevice.ipStr ?: ""),
+                                "mask" to (udpDevice.maskStr ?: ""),
+                                "gateway" to (udpDevice.gatewayStr ?: ""),
                                 "dhcp" to udpDevice.isDhcp
                             )
-                            devices.add(map)
+                            portByMac[mac]?.let { map["port"] = it }
+                            if (mac.isNotEmpty()) {
+                                byMac.putIfAbsent(mac, map)
+                            }
                             lastAddAt.set(android.os.SystemClock.elapsedRealtime())
                         }
+                    }
+                    // Đọc raw `XP0001FOUND` song song để lấy đúng cổng in TCP (byte 31..32 LE).
+                    kotlin.concurrent.thread(name = "xp-udp-port-scan") {
+                        NetworkConfigHelper.scanXpUdpPorts(byMac, portByMac, lastAddAt)
                     }
                     // Trước đây chờ cứng 1,5s. Giờ trả sớm: đã có máy trả lời và 0,6s không
                     // có thêm máy nào (máy in thường trả lời trong vài trăm ms) — kết quả
@@ -582,7 +593,8 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                             val quiet = last != 0L && now - startedAt >= 700 && now - last >= 600
                             if (quiet || now - startedAt >= 1500) {
                                 runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
-                                result.success(synchronized(devices) { devices.toList() })
+                                val out = byMac.values.map { it.toMap() }
+                                result.success(out)
                             } else {
                                 handler.postDelayed(this, 100)
                             }

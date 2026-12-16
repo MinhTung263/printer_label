@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../models/src.dart';
+
 /// Cấu hình mạng một máy in Gprinter (module Ethernet) khai báo qua UDP.
 class GprinterNetInfo {
   const GprinterNetInfo({
@@ -10,6 +12,7 @@ class GprinterNetInfo {
     required this.mask,
     required this.gateway,
     required this.dhcp,
+    this.port = LanAddress.defaultPort,
     this.name,
     this.version,
     this.serial,
@@ -21,13 +24,14 @@ class GprinterNetInfo {
   final String mask;
   final String gateway;
   final bool dhcp;
+  final int port;
   final String? name;
   final String? version;
   final String? serial;
 
   @override
   String toString() =>
-      'GprinterNetInfo(mac: $mac, ip: $ip, mask: $mask, gateway: $gateway, dhcp: $dhcp)';
+      'GprinterNetInfo(mac: $mac, ip: $ip, port: $port, mask: $mask, gateway: $gateway, dhcp: $dhcp)';
 }
 
 /// Giao thức cấu hình mạng máy in Gprinter qua UDP broadcast — lấy từ SDK Android chính
@@ -113,12 +117,16 @@ abstract final class GprinterUdp {
     final mac = bytes
         .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
         .join(':');
+    final parsedPort = int.tryParse(map['PRNPORT'] ?? '');
     return GprinterNetInfo(
       mac: mac,
       ip: ip,
       mask: map['SUBNETWORK'] ?? '',
       gateway: map['GATEWAY'] ?? '',
       dhcp: (map['DHCP'] ?? '').toLowerCase() == 'enable',
+      port: LanAddress.isValidPort(parsedPort)
+          ? parsedPort!
+          : LanAddress.defaultPort,
       name: map['DEVICENAME'],
       version: map['VER'],
       serial: map['SN'],

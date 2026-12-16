@@ -659,7 +659,9 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
             // device đang dùng tốt -> SDK báo CONNECT_INTERRUPT ("kết nối gián đoạn") và
             // job in mất kết nối giữa đường.
             if (releaseLanSocketAfterPrint && (specificConn == null || !specificConn.isConnect)) {
-                val ip = deviceId.substringAfter("LAN:", deviceId.substringAfter(':', deviceId))
+                val ip = normalizeLanAddress(
+                    if (deviceId.startsWith("LAN:")) deviceId.removePrefix("LAN:") else deviceId
+                )
                 if (registeredLanPrinters.contains(ip)) {
                     specificConn = ensureLanConnectedSync(ip)
                 }
@@ -865,11 +867,29 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
     }
 
 
+    /// Chuẩn hoá địa chỉ LAN (`"192.168.1.50"`, `"192.168.1.50:9101"`, `"LAN:192.168.1.50:9100"`):
+    /// cổng `9100` → chỉ giữ IP trần, cổng khác `9100` → giữ dạng `ip:port`.
+    internal fun normalizeLanAddress(raw: String): String {
+        val cleaned = raw.trim().removePrefix("LAN:").trim()
+        val colon = cleaned.lastIndexOf(':')
+        if (colon <= 0) return cleaned
+        val host = cleaned.substring(0, colon).trim()
+        val port = cleaned.substring(colon + 1).trim().toIntOrNull()
+        return if (host.isNotEmpty() && port != null && port in 1..65535) {
+            if (port == LanSocketConnection.DEFAULT_PORT) host else "$host:$port"
+        } else {
+            cleaned
+        }
+    }
+
     // For USB: returns the current device path from usbDevicePaths (updates each attach).
-    // For BT/LAN: strips the "TYPE:" prefix to get the raw address.
-    internal fun rawId(deviceId: String): String =
-        if (deviceId.startsWith("USB:")) usbDevicePaths[deviceId] ?: deviceId.substringAfter(':')
-        else deviceId.substringAfter(':')
+    // For BT/LAN: strips the "TYPE:" prefix to get the raw address (preserving ip:port for LAN).
+    internal fun rawId(deviceId: String): String = when {
+        deviceId.startsWith("USB:") -> usbDevicePaths[deviceId] ?: deviceId.removePrefix("USB:")
+        deviceId.startsWith("LAN:") -> normalizeLanAddress(deviceId.removePrefix("LAN:"))
+        deviceId.startsWith("BT:") -> deviceId.removePrefix("BT:")
+        else -> deviceId
+    }
 
     // Serial đã đọc được, theo đường dẫn thiết bị (/dev/bus/usb/...). Từ Android 10,
     // `serialNumber` ném SecurityException khi app CHƯA có quyền USB (và cả lúc thiết
@@ -991,7 +1011,8 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
     /// Thử lại có giãn nhịp: máy in đang in cho thiết bị khác sẽ từ chối kết nối, chờ
     /// một nhịp rồi thử lại thay vì báo lỗi ngay như thể máy in offline.
     internal fun ensureLanConnectedSync(ipAddress: String): IDeviceConnection? {
-        val deviceId = "LAN:$ipAddress"
+        val normalized = normalizeLanAddress(ipAddress)
+        val deviceId = "LAN:$normalized"
         if (isConnectionActive(deviceId)) return connections[deviceId]
 
         // Đang có lệnh connect() của người dùng chờ trên CÙNG deviceId (vừa bấm nút
@@ -1023,15 +1044,15 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
             // cũ chờ listener của SDK — vốn được post lên main — nên gọi từ main là treo tới
             // hết timeout). Tự giới hạn bởi LanSocketConnection.CONNECT_TIMEOUT_MS.
             val connected = runCatching {
-                device.connectSync(ipAddress, IConnectListener { _, _, _ -> })
+                device.connectSync(normalized, IConnectListener { _, _, _ -> })
             }.getOrDefault(false)
             if (connected && device.isConnect) {
-                lanLastFailure.remove(ipAddress)
+                lanLastFailure.remove(normalized)
                 return device
             }
 
             val failure = device.lastFailure ?: LanSocketConnection.Failure.TIMEOUT
-            lanLastFailure[ipAddress] = failure
+            lanLastFailure[normalized] = failure
             runCatching { device.close() }
             // remove() có điều kiện: nếu luồng khác đã thay device khác vào thì giữ nguyên.
             connections.remove(deviceId, device)
@@ -1045,11 +1066,11 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
                 // máy in không thử lại đúng cùng nhịp) — nhường socket cho thiết bị đang in.
                 val base = lanRetryBaseDelayMs shl (attempt - 1)
                 val delay = (base * (0.75 + Math.random() * 0.5)).toLong()
-                Log.i("PRINTER_LOG", "Máy in $ipAddress chưa kết nối được ($failure), thử lại sau ${delay}ms (lần ${attempt + 1}/$lanMaxAttempts)")
+                Log.i("PRINTER_LOG", "Máy in $normalized chưa kết nối được ($failure), thử lại sau ${delay}ms (lần ${attempt + 1}/$lanMaxAttempts)")
                 runCatching { Thread.sleep(delay) }
             }
         }
-        Log.w("PRINTER_LOG", "Không kết nối được máy in LAN $ipAddress: ${lanFailureMessage(ipAddress)}")
+        Log.w("PRINTER_LOG", "Không kết nối được máy in LAN $normalized: ${lanFailureMessage(normalized)}")
         return null
     }
 
@@ -1190,7 +1211,8 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
     }
 
     internal fun connectNet(ipAddress: String, result: Result) {
-        val deviceId = "LAN:$ipAddress"
+        val normalized = normalizeLanAddress(ipAddress)
+        val deviceId = "LAN:$normalized"
         // CHỈ ghi nhớ SAU khi kết nối thành công (trong makeConnectListener). Ghi nhớ ngay
         // ở đây sẽ làm guard "đã ghép nối" bên dưới trả về true cho lần bấm Connect ĐẦU
         // TIÊN tới một IP chưa từng kết nối được — báo thành công giả cho máy in không tồn tại.
@@ -1208,7 +1230,7 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
             // đó sẽ chiếm socket của thiết bị khác, và nếu người dùng in ngay sau đó thì
             // scheduleConnectTimeout có thể đóng socket giữa lúc đang in (-> không in ra).
             // Lần in tới ensureLanConnectedSync sẽ tự mở đúng lúc cần.
-            if (releaseLanSocketAfterPrint && registeredLanPrinters.contains(ipAddress)) {
+            if (releaseLanSocketAfterPrint && registeredLanPrinters.contains(normalized)) {
                 result.success(true)
                 return
             }
@@ -1234,7 +1256,7 @@ class PrinterLabelPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
                 runCatching { previousDevice.close() }
             }
             connectionTypes[deviceId] = ConnectionType.LAN
-            device.connect(ipAddress, makeConnectListener(deviceId))
+            device.connect(normalized, makeConnectListener(deviceId))
             // Lớp chờ ngoài PHẢI dài hơn timeout connect bên trong, nếu không nó đóng socket
             // khi đang bắt tay dở.
             scheduleConnectTimeout(deviceId, LAN_CONNECT_TIMEOUT_MS)

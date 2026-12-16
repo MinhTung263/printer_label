@@ -121,9 +121,10 @@ class PrinterLabel {
     return await _platform.disconnectPrinter(deviceId: deviceId);
   }
 
-  /// Connects to a network LAN printer using the specified [ipAddress].
+  /// Connects to a network LAN printer using the specified [ipAddress] (`ip` or `ip:port`).
   static Future<bool> connectLan({required String ipAddress}) async {
-    return await _platform.connectLan(ipAddress: ipAddress);
+    final normalized = LanAddress.parseLoose(ipAddress).normalized;
+    return await _platform.connectLan(ipAddress: normalized);
   }
 
   /// Re-connects to a previously seen USB printer using its stable
@@ -1799,6 +1800,8 @@ class PrinterLabel {
     String ip, {
     Duration timeout = const Duration(milliseconds: 800),
   }) async {
+    final host = LanAddress.parseLoose(ip).host;
+    if (host.isEmpty) return null;
     // Trả MAC ĐẦU TIÊN có được, không chờ đủ 4 nguồn: nguồn im lặng luôn chờ hết [timeout]
     // (800ms) trong khi máy tự khai MAC (UDP) trả lời trong vài chục ms. Trước đây Future.wait
     // làm máy chỉ nhận ra qua MAC (VD Xprinter) hiện tên chậm ~0,8s. MAC từ nguồn nào cũng là
@@ -1806,10 +1809,10 @@ class PrinterLabel {
     final sources = <Future<String?>>[
       // MAC do chính firmware máy in tự khai báo — đáng tin nhất, và gửi unicast nên
       // chạy được trên iPhone thật mà không cần entitlement multicast.
-      queryXpUdpInfo(ip, timeout: timeout).then((v) => v?.mac),
-      querySnmpMac(ip, timeout: timeout),
-      queryHttpMac(ip, timeout: timeout),
-      queryNetBiosMac(ip, timeout: timeout),
+      queryXpUdpInfo(host, timeout: timeout).then((v) => v?.mac),
+      querySnmpMac(host, timeout: timeout),
+      queryHttpMac(host, timeout: timeout),
+      queryNetBiosMac(host, timeout: timeout),
     ];
     final first = Completer<String?>();
     var left = sources.length;
@@ -1829,7 +1832,7 @@ class PrinterLabel {
     if (fastMac != null) return fastMac;
 
     try {
-      final nativeInfo = await _platform.getLanPrinterInfo(ip: ip);
+      final nativeInfo = await _platform.getLanPrinterInfo(ip: host);
       final mac = nativeInfo?['mac'] as String?;
       if (mac != null && mac.isNotEmpty) return mac;
     } catch (_) {}
@@ -1860,9 +1863,12 @@ class PrinterLabel {
     int port = 9100,
     Duration timeout = const Duration(milliseconds: 800),
   }) async {
+    final addr = LanAddress.parseLoose(ip, fallbackPort: port);
+    ip = addr.host;
+    port = addr.port;
     // Máy Gprinter đã tự khai tên model qua gói dò `B[]G`: dùng luôn, khỏi hỏi các nguồn
     // khác (nhanh hơn và đúng tên — các nguồn khác không trả lời với module Gprinter).
-    final gprinterName = _gprinterNameByIp[ip.trim()];
+    final gprinterName = _gprinterNameByIp[ip];
     if (gprinterName != null) return gprinterName;
     // Chạy song song tất cả các phương thức an toàn (HOÀN TOÀN KHÔNG GỬI DỮ LIỆU
     // TỚI PORT 9100), xếp theo thứ tự ưu tiên: SNMP trả đúng tên model ghi trên
@@ -1992,8 +1998,15 @@ class PrinterLabel {
     int port = 9100,
     int samples = 5,
     Duration cacheFor = const Duration(seconds: 10),
-  }) =>
-      LanQuality.measure(ip, port: port, samples: samples, cacheFor: cacheFor);
+  }) {
+    final addr = LanAddress.parseLoose(ip, fallbackPort: port);
+    return LanQuality.measure(
+      addr.host,
+      port: addr.port,
+      samples: samples,
+      cacheFor: cacheFor,
+    );
+  }
 
   /// Tên/hãng/MAC đã nhận diện theo IP trong phiên chạy app: quét lại (mở lại
   /// màn thêm máy in) hiện tên ngay thay vì chờ hỏi lại máy in.
@@ -2056,16 +2069,19 @@ class PrinterLabel {
 
     // Máy đang chờ tên (xem [nameWait]): hết giờ thì phát bản theo IP.
     final Map<String, Timer> waitingName = {};
+    final Map<String, int> portByIp = {};
     void emitIpOnly(String ip) {
       waitingName.remove(ip)?.cancel();
       if (!controller.isClosed) {
-        controller.add(LanDeviceModel.fromIp(ip, port: port));
+        controller.add(LanDeviceModel.fromIp(ip, port: portByIp[ip] ?? port));
       }
     }
 
     // Quét song song qua SDK độc quyền (Xprinter/POS UDP broadcast) — nguồn MAC
     // đáng tin cậy nhất hiện có cho các máy in đó, dùng làm fallback cho từng IP bên dưới.
     final Map<String, String> sdkMacByIp = {};
+    // Cổng in thật do máy in khai báo qua UDP (XP0001FOUND byte 31..32 / Gprinter PRNPORT).
+    final Map<String, int> sdkPortByIp = {};
     // Máy trả lời broadcast (UDP) — cả khi cổng in đang bận với thiết bị khác.
     final Set<String> sdkIps = <String>{};
     // Có hạn: bản quét SDK đôi khi không trả về (log 27/11: cả lượt dò treo tới 30s).
@@ -2081,6 +2097,10 @@ class PrinterLabel {
             if (ip == null || ip.isEmpty) continue;
             sdkIps.add(ip);
             if (mac != null && mac.isNotEmpty) sdkMacByIp[ip] = mac;
+            final parsedPort = int.tryParse(item['port'] ?? '');
+            if (LanAddress.isValidPort(parsedPort)) {
+              sdkPortByIp[ip] = parsedPort!;
+            }
           }
         })
         .catchError((_) {});
@@ -2089,7 +2109,7 @@ class PrinterLabel {
     // đóng stream, không thì máy tìm thấy cuối dải (VD .254) mất tên.
     final pending = <Future<void>>[];
 
-    Future<void> resolveDetails(String ip) async {
+    Future<void> resolveDetails(String ip, int devicePort) async {
       String? modelName;
       String? mac;
       LanDeviceModel? last = _lanDeviceCache[ip];
@@ -2116,7 +2136,7 @@ class PrinterLabel {
           // Chưa nhận ra tên lần này thì giữ tên đã nhớ từ lần quét trước.
           name: displayName ?? last?.name,
           vendor: vendor ?? last?.vendor,
-          port: port,
+          port: devicePort,
           mac: mac ?? last?.mac,
           dhcp: dhcp ?? last?.dhcp,
         );
@@ -2124,6 +2144,7 @@ class PrinterLabel {
         if (prev != null &&
             prev.name == device.name &&
             prev.vendor == device.vendor &&
+            prev.port == device.port &&
             prev.mac == device.mac &&
             prev.dhcp == device.dhcp) {
           return;
@@ -2136,7 +2157,7 @@ class PrinterLabel {
 
       try {
         await Future.wait([
-          getLanPrinterName(ip, port: port).then((v) {
+          getLanPrinterName(ip, port: devicePort).then((v) {
             modelName = v;
             emit();
           }),
@@ -2161,17 +2182,23 @@ class PrinterLabel {
       } catch (_) {}
     }
 
-    void onIp(String ip) {
+    void onIp(String ip, {int? devicePort}) {
       if (!emitted.add(ip) || controller.isClosed) return;
+      final resolvedPort = devicePort ?? port;
+      portByIp[ip] = resolvedPort;
 
       // 1. Máy đã gặp (nhớ tên) thì hiện ngay tên đã nhớ, vẫn hỏi lại bên dưới để
       // cập nhật nếu đổi máy. Máy mới: phát ngay với IP (< 100ms), hoặc chờ có
       // tên nếu đặt [nameWait].
       final cached = _lanDeviceCache[ip];
       if (cached != null) {
-        controller.add(cached);
+        final updated = cached.port == resolvedPort
+            ? cached
+            : cached.copyWith(port: resolvedPort);
+        _lanDeviceCache[ip] = updated;
+        controller.add(updated);
       } else if (nameWait == null || !queryDeviceName) {
-        controller.add(LanDeviceModel.fromIp(ip, port: port));
+        controller.add(LanDeviceModel.fromIp(ip, port: resolvedPort));
       } else {
         waitingName[ip] = Timer(nameWait, () => emitIpOnly(ip));
       }
@@ -2183,14 +2210,37 @@ class PrinterLabel {
       // được giữ cả lượt dò — trước đây stream chỉ đóng khi MỌI máy hỏi xong (đã gặp 30s).
       // Thông tin về muộn vẫn được phát nếu stream còn mở, và vẫn vào bộ nhớ tên đã biết.
       pending.add(
-        resolveDetails(ip).timeout(_resolveDetailsCap, onTimeout: () {}),
+        resolveDetails(
+          ip,
+          resolvedPort,
+        ).timeout(_resolveDetailsCap, onTimeout: () {}),
       );
     }
 
     // Máy in trả lời broadcast mà CÙNG dải với thiết bị: là máy in dùng được, kể cả khi lượt dò
-    // cổng 9100 bỏ sót (máy in nhiệt chỉ nhận một kết nối — đang in / đang bị thiết bị khác giữ
-    // thì từ chối, kết quả quét "lúc thấy lúc không": log 27/11 14:19–14:20 cùng một máy lần thấy
-    // 3, lần 1, lần 2 máy). Máy khác dải là việc của mục "máy lệch dải", không thêm ở đây.
+    // cổng 9100 bỏ sót (máy đang bận, hoặc máy đã ĐỔI PORT khác 9100). Nếu gói UDP khai báo cổng
+    // khác 9100, kiểm chứng nhanh TCP để chống firmware lạ trả byte rác nhưng vẫn giữ đúng cổng
+    // thật khi máy đã đổi cổng.
+    Future<int> resolveSdkPort(String ip) async {
+      final advertised = sdkPortByIp[ip];
+      if (advertised == null || advertised == port) return port;
+      if (await _tcpOpen(
+        ip,
+        advertised,
+        timeout: const Duration(milliseconds: 500),
+      )) {
+        return advertised;
+      }
+      if (await _tcpOpen(
+        ip,
+        port,
+        timeout: const Duration(milliseconds: 400),
+      )) {
+        return port;
+      }
+      return advertised;
+    }
+
     final Future<void> sdkFeed = sdkScanDone
         .then((_) async {
           if (sdkIps.isEmpty) return;
@@ -2198,9 +2248,18 @@ class PrinterLabel {
             for (final ip in await _localPrivateIpv4s())
               ip.split('.').take(3).join('.'),
           };
-          for (final ip in sdkIps) {
-            if (mySubnets.contains(ip.split('.').take(3).join('.'))) onIp(ip);
-          }
+          final sameSubnetIps = [
+            for (final ip in sdkIps)
+              if (mySubnets.contains(ip.split('.').take(3).join('.')) &&
+                  !emitted.contains(ip))
+                ip,
+          ];
+          await Future.wait(
+            sameSubnetIps.map((ip) async {
+              final resolvedPort = await resolveSdkPort(ip);
+              onIp(ip, devicePort: resolvedPort);
+            }),
+          );
         })
         .catchError((_) {});
 
@@ -2379,6 +2438,9 @@ class PrinterLabel {
     /// = gửi mã của cả hai loại như trước (máy in hoá đơn có thể in ký tự lạ).
     bool detectType = true,
   }) async {
+    final addr = LanAddress.parseLoose(ipAddress, fallbackPort: port);
+    ipAddress = addr.host;
+    port = addr.port;
     var escpos = true;
     var tspl = true;
     if (detectType) {
@@ -3215,6 +3277,9 @@ class PrinterLabel {
     int port = 9100,
     bool askPrinter = true,
   }) async {
+    final addr = LanAddress.parseLoose(ip, fallbackPort: port);
+    ip = addr.host;
+    port = addr.port;
     final known = _knownLanguageOf(mac: mac, ip: ip);
     if (known != null) return known;
 
@@ -3395,6 +3460,7 @@ class PrinterLabel {
                   'mask': g.mask,
                   'gateway': g.gateway,
                   'dhcp': '${g.dhcp}',
+                  'port': '${g.port}',
                   'proto': 'gprinter',
                   if (g.name != null) 'name': g.name!,
                 },
@@ -3450,6 +3516,7 @@ class PrinterLabel {
       // Máy tìm qua broadcast hãng (Epson / Star) không báo gateway / DHCP và không
       // đổi IP được bằng [changeLanPrinterIp]: không xét ở đây.
       if (item['vendor'] != null) continue;
+      final parsedPort = int.tryParse(item['port'] ?? '');
       printers.putIfAbsent(
         mac,
         () => LanPrinterNetInfo(
@@ -3458,6 +3525,9 @@ class PrinterLabel {
           mask: item['mask'] ?? '',
           gateway: item['gateway']?.trim() ?? '',
           dhcp: item['dhcp'] == 'true',
+          port: LanAddress.isValidPort(parsedPort)
+              ? parsedPort!
+              : LanAddress.defaultPort,
         ),
       );
     }
@@ -3535,7 +3605,7 @@ class PrinterLabel {
     String ip, {
     Duration timeout = const Duration(milliseconds: 800),
   }) async {
-    final dest = InternetAddress.tryParse(ip.trim());
+    final dest = InternetAddress.tryParse(LanAddress.parseLoose(ip).host);
     if (dest == null || dest.type != InternetAddressType.IPv4) return null;
 
     RawDatagramSocket? socket;
@@ -3591,12 +3661,16 @@ class PrinterLabel {
     );
     if (mac == null) return null;
     String ipAt(int i) => d.sublist(i, i + 4).join('.');
+    final rawPort = d.length >= 33
+        ? (d[31] | (d[32] << 8))
+        : LanAddress.defaultPort;
     return LanPrinterNetInfo(
       mac: mac,
       ip: ipAt(19),
       mask: ipAt(23),
       gateway: ipAt(27),
       dhcp: d.length >= 34 && d[33] == 1,
+      port: LanAddress.isValidPort(rawPort) ? rawPort : LanAddress.defaultPort,
     );
   }
 

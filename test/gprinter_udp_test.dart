@@ -103,5 +103,28 @@ void main() {
     expect(info, isNotNull);
     expect(info!.ip, '192.168.1.247');
     expect(info.mac, '00:47:50:3D:B4:A4');
+    expect(info.port, 9100);
+  });
+
+  test('parseDevice đọc đúng PRNPORT khác 9100', () {
+    final info = GprinterUdp.parseDevice(
+      ascii.encode(
+        'MAC:00475025CCBC;IP:192.168.1.50;SUBNETWORK:255.255.255.0;'
+        'GATEWAY:192.168.1.1;DHCP:Disable;PRNPORT:9105;',
+      ),
+    );
+    expect(info, isNotNull);
+    expect(info!.port, 9105);
+  });
+
+  test('PRNPORT rỗng hoặc không hợp lệ rơi về 9100', () {
+    final zero = GprinterUdp.parseDevice(
+      ascii.encode('MAC:00475025CCBC;IP:192.168.1.50;PRNPORT:0;'),
+    );
+    final bad = GprinterUdp.parseDevice(
+      ascii.encode('MAC:00475025CCBC;IP:192.168.1.50;PRNPORT:99999;'),
+    );
+    expect(zero!.port, 9100);
+    expect(bad!.port, 9100);
   });
 }
