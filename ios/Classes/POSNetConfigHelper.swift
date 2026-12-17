@@ -100,7 +100,42 @@ class POSNetConfigHelper {
 
     // MARK: - Network Interfaces
 
-    /// Lấy danh sách địa chỉ Broadcast của các network interface đang hoạt động (ví dụ: en0).
+    private static func isIgnoredInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let ignored = ["pdp_ip", "utun", "tun", "ppp", "ipsec", "wg", "awdl", "llw", "anpi", "lo"]
+        return ignored.contains { lower.hasPrefix($0) }
+    }
+
+    /// Tìm interface index của Wi-Fi / Ethernet (`en0`, `en*`) đang có IPv4 nội bộ để ép
+    /// gói broadcast `255.255.255.255` đi ra đúng LAN thay vì 4G (`pdp_ip0`) hoặc VPN (`utun*`).
+    static func lanInterfaceIndex() -> UInt32? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var fallback: UInt32?
+        for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING | IFF_BROADCAST)) == (IFF_UP | IFF_RUNNING | IFF_BROADCAST),
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addrPtr = ptr.pointee.ifa_addr,
+                  addrPtr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: ptr.pointee.ifa_name)
+            if isIgnoredInterface(name) { continue }
+            let idx = if_nametoindex(name)
+            if idx == 0 { continue }
+            if name == "en0" { return idx }
+            if name.hasPrefix("en") && fallback == nil { fallback = idx }
+        }
+        return fallback
+    }
+
+    private static func bindSocketToLanInterface(_ sock: Int32) {
+        guard var idx = lanInterfaceIndex() else { return }
+        _ = setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+    }
+
+    /// Lấy danh sách địa chỉ Broadcast của các network interface LAN đang hoạt động (ví dụ: en0).
     static func getBroadcastAddresses() -> [String] {
         var addresses = [String]()
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -111,6 +146,8 @@ class POSNetConfigHelper {
             let flags = Int32(ptr.pointee.ifa_flags)
             guard let addrPtr = ptr.pointee.ifa_addr else { continue }
             let addr = addrPtr.pointee
+            let name = String(cString: ptr.pointee.ifa_name)
+            if isIgnoredInterface(name) { continue }
 
             if (flags & (IFF_UP | IFF_RUNNING | IFF_BROADCAST)) == (IFF_UP | IFF_RUNNING | IFF_BROADCAST) &&
                (flags & IFF_LOOPBACK) == 0 {
@@ -159,6 +196,7 @@ class POSNetConfigHelper {
 
         var broadcastEnable: Int32 = 1
         setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, socklen_t(MemoryLayout<Int32>.size))
+        bindSocketToLanInterface(sock)
 
         var tv = timeval(tv_sec: 1, tv_usec: 0)
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -219,6 +257,7 @@ class POSNetConfigHelper {
 
             var broadcast: Int32 = 1
             setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
+            bindSocketToLanInterface(sock)
 
             var tv = timeval(tv_sec: 0, tv_usec: 200000) // 200ms recv timeout per loop
             setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

@@ -474,7 +474,17 @@ class PrinterLabel {
         n.startsWith('ppp') ||
         n.startsWith('ipsec') ||
         n.startsWith('wg') ||
-        n.startsWith('tap');
+        n.startsWith('tap') ||
+        // Mạng di động 4G/5G (CGNAT 10.x.x.x trên iOS/Android) & P2P nội bộ Apple:
+        // không phải LAN cửa hàng, không chứa máy in.
+        n.startsWith('pdp_ip') ||
+        n.startsWith('rmnet') ||
+        n.startsWith('ccmni') ||
+        n.startsWith('awdl') ||
+        n.startsWith('llw') ||
+        n.startsWith('anpi') ||
+        n.startsWith('p2p') ||
+        n.startsWith('dummy');
   }
 
   /// Checks if a name is a generic clone emulation string rather than a true hardware model.

@@ -395,8 +395,20 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
         case "scan_net_printers":
             let scanTimeout: Double = 1.5
             let queue = DispatchQueue(label: "com.printerlabel.scan.\(UUID().uuidString)")
-            var devices: [[String: Any]] = []
-            var seenKeys = Set<String>()
+            var devicesByKey: [String: [String: Any]] = [:]
+            var keyOrder: [String] = []
+            func upsertDevice(_ device: [String: Any], preferOverwrite: Bool) {
+                let ip = (device["ip"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+                let mac = (device["mac"] as? String ?? "").trimmingCharacters(in: .whitespaces).uppercased()
+                guard !ip.isEmpty else { return }
+                let key = mac.isEmpty ? "ip:\(ip)" : "mac:\(mac)"
+                if devicesByKey[key] == nil {
+                    keyOrder.append(key)
+                    devicesByKey[key] = device
+                } else if preferOverwrite {
+                    devicesByKey[key] = device
+                }
+            }
 
             // 1. Quét qua PTDispatcher (PT SDK)
             PTDispatcher.share()?.findAllPeripheralBlock = { (printerArray: NSMutableArray?) in
@@ -406,11 +418,8 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
                         let ip = printer.ip ?? ""
                         let mac = printer.mac ?? ""
                         guard !ip.isEmpty else { continue }
-                        let key = "\(ip)|\(mac)"
-                        if seenKeys.insert(key).inserted {
-                            devices.append(["mac": mac, "ip": ip])
-                            print("[iOS scan PT] Found: ip=\(ip) mac=\(mac)")
-                        }
+                        upsertDevice(["mac": mac, "ip": ip], preferOverwrite: false)
+                        print("[iOS scan PT] Found: ip=\(ip) mac=\(mac)")
                     }
                 }
             }
@@ -433,11 +442,8 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
                         let ip = d["ip"] as? String ?? ""
                         let mac = d["mac"] as? String ?? ""
                         guard !ip.isEmpty else { continue }
-                        let key = "\(ip)|\(mac)"
-                        if seenKeys.insert(key).inserted {
-                            devices.append(d)
-                            print("[iOS scan UDP] Found: ip=\(ip) mac=\(mac)")
-                        }
+                        upsertDevice(d, preferOverwrite: true)
+                        print("[iOS scan UDP] Found: ip=\(ip) mac=\(mac)")
                     }
                 }
             }
@@ -452,18 +458,19 @@ public class PrinterLabelPlugin: NSObject, FlutterPlugin {
                 guard !answered else { return }
                 answered = true
                 queue.sync {
-                    for device in devices {
+                    let out = keyOrder.compactMap { devicesByKey[$0] }
+                    for device in out {
                         if let mac = device["mac"] as? String, !mac.isEmpty,
                            let ip = device["ip"] as? String, !ip.isEmpty {
                             self.lastScannedMacToIp[mac.uppercased()] = ip
                         }
                     }
-                    result(devices)
+                    result(out)
                 }
             }
             func tick() {
                 guard !answered else { return }
-                let (count, udpFinished) = queue.sync { (devices.count, udpDone) }
+                let (count, udpFinished) = queue.sync { (devicesByKey.count, udpDone) }
                 let now = DispatchTime.now()
                 if count != lastCount { lastCount = count; lastChangeAt = now }
                 let elapsed = Double(now.uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1e9
