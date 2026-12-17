@@ -1,5 +1,9 @@
 package com.printer.printer_label
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.SystemClock
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -98,16 +102,21 @@ object NetworkConfigHelper {
         return packet
     }
 
-    /// Đọc gói trả lời `XP0001FOUND` (>= 33 byte, đo từ máy Xprinter / PDIT thật).
+    /// Đọc gói trả lời `XP0001FOUND` (>= 31 byte, tương thích cả firmware Xprinter đời cũ
+    /// 31–32 byte không kèm port/DHCP lẫn máy 34 byte như PDIT / Xprinter mới).
     fun parseXpFoundPacket(buf: ByteArray, length: Int): MutableMap<String, Any>? {
-        if (length < 33 || length > buf.size) return null
+        if (length < 31 || length > buf.size) return null
         if (String(buf, 0, 11, Charsets.US_ASCII) != "XP0001FOUND") return null
         val mac = (11..16).joinToString(":") { "%02X".format(buf[it].toInt() and 0xFF) }
         val ip = (19..22).joinToString(".") { "${buf[it].toInt() and 0xFF}" }
         if (ip == "0.0.0.0") return null
         val mask = (23..26).joinToString(".") { "${buf[it].toInt() and 0xFF}" }
         val gw = (27..30).joinToString(".") { "${buf[it].toInt() and 0xFF}" }
-        val rawPort = (buf[31].toInt() and 0xFF) or ((buf[32].toInt() and 0xFF) shl 8)
+        val rawPort = if (length >= 33) {
+            (buf[31].toInt() and 0xFF) or ((buf[32].toInt() and 0xFF) shl 8)
+        } else {
+            DEFAULT_PRINT_PORT
+        }
         val portVal = if (rawPort in 1..65535) rawPort else DEFAULT_PRINT_PORT
         val dhcp = length >= 34 && (buf[33].toInt() and 0xFF) == 1
         return mutableMapOf(
@@ -123,6 +132,7 @@ object NetworkConfigHelper {
     /// Gửi gói `XP0001SAVE` (34 byte chuẩn) qua UDP broadcast tới cổng 9000 từ socket tạm
     /// (không chiếm cổng 9000 nên không bị `BindException` như `PosUdpNet.udpNetConfig`).
     /// Gửi 3 nhịp tới `255.255.255.255`, broadcast từng giao diện mạng và `currentIp` (nếu có).
+    /// Gắn socket vào Wi-Fi/Ethernet nếu có [context] để không đi nhầm sang 4G khi Wi-Fi không có Internet.
     fun sendXpUdpSave(
         mac: String,
         ip: String,
@@ -131,6 +141,7 @@ object NetworkConfigHelper {
         dhcp: Boolean = false,
         currentIp: String? = null,
         port: Int = DEFAULT_PRINT_PORT,
+        context: Context? = null,
     ): Boolean {
         val packet = buildXpSavePacket(
             mac = mac,
@@ -149,6 +160,7 @@ object NetworkConfigHelper {
         var anySent = false
         runCatching {
             DatagramSocket().use { sock ->
+                bindDatagramToLocalNetwork(context, sock)
                 sock.broadcast = true
                 repeat(3) { attempt ->
                     for (host in targets) {
@@ -174,10 +186,12 @@ object NetworkConfigHelper {
         durationMs: Long = 1500L,
         minWaitMs: Long = 700L,
         quietMs: Long = 600L,
+        context: Context? = null,
     ): List<Map<String, Any>> {
         val byMac = LinkedHashMap<String, Map<String, Any>>()
         val sock = openScanSocket() ?: return emptyList()
         sock.use { s ->
+            bindDatagramToLocalNetwork(context, s)
             s.broadcast = true
             s.soTimeout = 200
             val startedAt = SystemClock.elapsedRealtime()
@@ -223,6 +237,27 @@ object NetworkConfigHelper {
             return s
         }
         return runCatching { DatagramSocket() }.getOrNull()
+    }
+
+    /// Gắn socket UDP vào mạng Wi-Fi / Ethernet đang nối (Android 6+) để broadcast
+    /// `255.255.255.255` luôn đi ra đúng LAN kể cả khi điện thoại bật song song 4G
+    /// và Wi-Fi không có Internet.
+    private fun bindDatagramToLocalNetwork(context: Context?, sock: DatagramSocket) {
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val cm = context.applicationContext
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching {
+            @Suppress("DEPRECATION")
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    network.bindSocket(sock)
+                    return
+                }
+            }
+        }
     }
 
     private fun broadcastTargets(): Set<String> {

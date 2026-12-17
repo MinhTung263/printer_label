@@ -302,7 +302,7 @@ class POSNetConfigHelper {
                     }
                 }
 
-                if count >= 33 {
+                if count >= 31 {
                     let headerString = String(bytes: recvBuf[0..<min(11, count)], encoding: .ascii) ?? ""
                     if headerString.contains("XP0001FOUND") {
                         let macBytes = Array(recvBuf[11..<min(17, count)])

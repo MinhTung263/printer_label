@@ -95,4 +95,22 @@ class NetworkConfigHelperTest {
         assertEquals(9100, parsed!!["port"])
         assertTrue(parsed["dhcp"] as Boolean)
     }
+
+    @Test
+    fun parseXpFoundPacket_supportsLegacy31ByteXprinterReply() {
+        val raw = ByteArray(31)
+        System.arraycopy("XP0001FOUND".toByteArray(Charsets.US_ASCII), 0, raw, 0, 11)
+        val mac = byteArrayOf(0x00, 0x61, 0xE2.toByte(), 0x1F, 0xC9.toByte(), 0x43)
+        System.arraycopy(mac, 0, raw, 11, 6)
+        raw[19] = 192.toByte(); raw[20] = 168.toByte(); raw[21] = 1; raw[22] = 88
+        raw[23] = 255.toByte(); raw[24] = 255.toByte(); raw[25] = 255.toByte(); raw[26] = 0
+        raw[27] = 192.toByte(); raw[28] = 168.toByte(); raw[29] = 1; raw[30] = 1
+
+        val parsed = NetworkConfigHelper.parseXpFoundPacket(raw, raw.size)
+        assertNotNull(parsed)
+        assertEquals("00:61:E2:1F:C9:43", parsed!!["mac"])
+        assertEquals("192.168.1.88", parsed["ip"])
+        assertEquals(9100, parsed["port"])
+        assertFalse(parsed["dhcp"] as Boolean)
+    }
 }

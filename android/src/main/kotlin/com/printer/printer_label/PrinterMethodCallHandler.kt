@@ -554,9 +554,10 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                                 acquire()
                             }
                     }.getOrNull()
+                    val appCtx = plugin.activity ?: plugin.mContext
                     kotlin.concurrent.thread(name = "xp-udp-scan") {
                         val out = try {
-                            NetworkConfigHelper.scanXpUdp()
+                            NetworkConfigHelper.scanXpUdp(context = appCtx)
                         } finally {
                             runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
                         }
@@ -573,6 +574,7 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                     val gateway = call.argument<String>("gateway") ?: ""
                     val dhcp = call.argument<Boolean>("dhcp") ?: false
                     val currentIp = call.argument<String>("current_ip")
+                    val appCtx = plugin.activity ?: plugin.mContext
 
                     // Chạy trên background thread — gửi UDP có thể block.
                     // Gửi trực tiếp gói XP0001SAVE đủ 34 byte (cổng 9100 = 0x8C 0x23) từ socket
@@ -587,6 +589,7 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                                 gateway = gateway,
                                 dhcp = dhcp,
                                 currentIp = currentIp,
+                                context = appCtx,
                             )
                         } else {
                             false
