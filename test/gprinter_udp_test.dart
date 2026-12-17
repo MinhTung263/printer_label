@@ -127,4 +127,11 @@ void main() {
     expect(zero!.port, 9100);
     expect(bad!.port, 9100);
   });
+
+  test('isGprinterMac nhận diện OUI 00:47:50 và bỏ qua MAC không hợp lệ', () {
+    expect(PrinterLabel.isGprinterMac('00:47:50:25:cc:bc'), isTrue);
+    expect(PrinterLabel.isGprinterMac('00-47-50-25-CC-BC'), isTrue);
+    expect(PrinterLabel.isGprinterMac('00:1A:EF:CB:2C:B0'), isFalse);
+    expect(PrinterLabel.isGprinterMac(null), isFalse);
+  });
 }

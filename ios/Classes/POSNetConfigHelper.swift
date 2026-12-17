@@ -256,25 +256,30 @@ class POSNetConfigHelper {
                 destinations.insert(bcast)
             }
 
-            for dest in destinations {
-                var targetAddr = sockaddr_in()
-                targetAddr.sin_family = sa_family_t(AF_INET)
-                targetAddr.sin_port = port.bigEndian
-                if inet_pton(AF_INET, dest, &targetAddr.sin_addr) == 1 {
-                    _ = withUnsafePointer(to: &targetAddr) { ptr in
-                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                            findBytes.withUnsafeBufferPointer { buf in
-                                sendto(sock, buf.baseAddress, findBytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            func sendFindWave() {
+                for dest in destinations {
+                    var targetAddr = sockaddr_in()
+                    targetAddr.sin_family = sa_family_t(AF_INET)
+                    targetAddr.sin_port = port.bigEndian
+                    if inet_pton(AF_INET, dest, &targetAddr.sin_addr) == 1 {
+                        _ = withUnsafePointer(to: &targetAddr) { ptr in
+                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                findBytes.withUnsafeBufferPointer { buf in
+                                    sendto(sock, buf.baseAddress, findBytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
                             }
                         }
                     }
                 }
             }
 
+            sendFindWave()
+
             var discovered: [[String: Any]] = []
             var seenMacs = Set<String>()
             let startTime = Date()
             var lastFoundAt: Date?
+            var resent = false
             var recvBuf = [UInt8](repeating: 0, count: 512)
 
             while Date().timeIntervalSince(startTime) < timeout {
@@ -283,6 +288,10 @@ class POSNetConfigHelper {
                    Date().timeIntervalSince(startTime) >= 0.7,
                    Date().timeIntervalSince(last) >= 0.6 {
                     break
+                }
+                if !resent && Date().timeIntervalSince(startTime) >= 0.3 {
+                    resent = true
+                    sendFindWave()
                 }
                 var srcAddr = sockaddr_in()
                 var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)

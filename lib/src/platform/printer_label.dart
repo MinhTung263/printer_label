@@ -3203,12 +3203,18 @@ class PrinterLabel {
         Iterable<int>.generate(p.length).every((i) => p[i] == data[i]),
   );
 
+  /// `true` nếu máy có địa chỉ [mac] dùng giao thức UDP Gprinter (`B[]G`, cổng 3000) —
+  /// đã trả lời trong lần quét gần nhất hoặc thuộc OUI Gprinter (`00:47:50`).
+  static bool isGprinterMac(String? mac) {
+    final norm = normalizeMac(mac);
+    return norm != null &&
+        (_gprinterMacs.contains(norm) || norm.startsWith('00:47:50'));
+  }
+
   /// Máy [ip] đã biết là Gprinter (trả lời gói dò `B[]G`, hoặc MAC module Gprinter).
   static bool _isKnownGprinter(String ip) {
     if (_gprinterNameByIp.containsKey(ip)) return true;
-    final mac = normalizeMac(_lanDeviceCache[ip]?.mac);
-    return mac != null &&
-        (_gprinterMacs.contains(mac) || mac.startsWith('00:47:50'));
+    return isGprinterMac(_lanDeviceCache[ip]?.mac);
   }
 
   /// MAC các máy in nói giao thức Gprinter (UDP `B[]G`), điền sau mỗi lần dò.
@@ -3964,7 +3970,7 @@ class PrinterLabel {
     final info = skipProbe ? null : await queryXpUdpInfo(oldIp);
     String? printerMac = normalizeMac(mac) ?? info?.mac;
     printerMac ??= normalizeMac(await resolveLanPrinterMac(oldIp));
-    final isGprinter = printerMac != null && _gprinterMacs.contains(printerMac);
+    final isGprinter = printerMac != null && isGprinterMac(printerMac);
 
     // Cách gửi lệnh: máy trả lời XP0001FIND -> UDP XP0001SAVE; TSC/Godex/Zebra do
     // plugin tự nhận ra -> lệnh văn bản qua 9100.

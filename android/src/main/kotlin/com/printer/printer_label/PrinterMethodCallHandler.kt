@@ -554,53 +554,16 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                                 acquire()
                             }
                     }.getOrNull()
-                    // Callback của SDK chạy trên thread khác. `UdpDevice` của SDK không có trường
-                    // `port`, nên chạy song song một socket UDP `XP0001FIND` để đọc byte [31..32]
-                    // (cổng in little-endian) ngay trong cùng cửa sổ MulticastLock.
-                    val byMac = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, Any>>()
-                    val portByMac = java.util.concurrent.ConcurrentHashMap<String, Int>()
-                    val lastAddAt = java.util.concurrent.atomic.AtomicLong(0L)
-                    net.posprinter.POSPrinter.searchNetDevice { udpDevice ->
-                        if (udpDevice != null) {
-                            val mac = udpDevice.macStr?.uppercase() ?: ""
-                            val map = mutableMapOf<String, Any>(
-                                "mac" to (udpDevice.macStr ?: ""),
-                                "ip" to (udpDevice.ipStr ?: ""),
-                                "mask" to (udpDevice.maskStr ?: ""),
-                                "gateway" to (udpDevice.gatewayStr ?: ""),
-                                "dhcp" to udpDevice.isDhcp
-                            )
-                            portByMac[mac]?.let { map["port"] = it }
-                            if (mac.isNotEmpty()) {
-                                byMac.putIfAbsent(mac, map)
-                            }
-                            lastAddAt.set(android.os.SystemClock.elapsedRealtime())
+                    kotlin.concurrent.thread(name = "xp-udp-scan") {
+                        val out = try {
+                            NetworkConfigHelper.scanXpUdp()
+                        } finally {
+                            runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
+                        }
+                        Handler(Looper.getMainLooper()).post {
+                            result.success(out)
                         }
                     }
-                    // Đọc raw `XP0001FOUND` song song để lấy đúng cổng in TCP (byte 31..32 LE).
-                    kotlin.concurrent.thread(name = "xp-udp-port-scan") {
-                        NetworkConfigHelper.scanXpUdpPorts(byMac, portByMac, lastAddAt)
-                    }
-                    // Trước đây chờ cứng 1,5s. Giờ trả sớm: đã có máy trả lời và 0,6s không
-                    // có thêm máy nào (máy in thường trả lời trong vài trăm ms) — kết quả
-                    // hiện nhanh hơn rõ khi có máy; không có máy nào thì vẫn chờ đủ 1,5s.
-                    val startedAt = android.os.SystemClock.elapsedRealtime()
-                    val handler = Handler(Looper.getMainLooper())
-                    val tick = object : Runnable {
-                        override fun run() {
-                            val now = android.os.SystemClock.elapsedRealtime()
-                            val last = lastAddAt.get()
-                            val quiet = last != 0L && now - startedAt >= 700 && now - last >= 600
-                            if (quiet || now - startedAt >= 1500) {
-                                runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
-                                val out = byMac.values.map { it.toMap() }
-                                result.success(out)
-                            } else {
-                                handler.postDelayed(this, 100)
-                            }
-                        }
-                    }
-                    handler.postDelayed(tick, 100)
                 }
 
                 "set_net_ip" -> {
@@ -609,27 +572,24 @@ class PrinterMethodCallHandler(private val plugin: PrinterLabelPlugin) : MethodC
                     val mask = call.argument<String>("mask") ?: "255.255.255.0"
                     val gateway = call.argument<String>("gateway") ?: ""
                     val dhcp = call.argument<Boolean>("dhcp") ?: false
+                    val currentIp = call.argument<String>("current_ip")
 
                     // Chạy trên background thread — gửi UDP có thể block.
-                    // Chỉ gửi UDP XP0001SAVE theo MAC tới cổng 9000 (không vào cổng in 9100
-                    // nên không in rác). Trả `true` = đã gửi được gói, KHÔNG phải máy in đã
-                    // đổi IP — Dart (`changeLanPrinterIp`) tự xác minh sau khi gửi.
-                    // Không có MAC thì không có cách gửi an toàn trên Android -> `false`.
-                    kotlin.concurrent.thread {
-                        var sent = false
-                        if (mac.isNotEmpty() && ip.isNotEmpty()) {
-                            try {
-                                net.posprinter.POSPrinter.udpNetConfig(
-                                    NetworkConfigHelper.parseMac(mac),
-                                    NetworkConfigHelper.parseIp(ip),
-                                    NetworkConfigHelper.parseIp(mask),
-                                    if (gateway.isNotEmpty()) NetworkConfigHelper.parseIp(gateway)
-                                    else ByteArray(4),
-                                    dhcp
-                                )
-                                sent = true
-                            } catch (_: Exception) {
-                            }
+                    // Gửi trực tiếp gói XP0001SAVE đủ 34 byte (cổng 9100 = 0x8C 0x23) từ socket
+                    // tạm: không dùng `POSPrinter.udpNetConfig` (AAR viết sai byte cổng 0x8C 0x17
+                    // = 6028, thiếu byte padding 34, và bind cổng 9000 gây BindException).
+                    kotlin.concurrent.thread(name = "xp-udp-save") {
+                        val sent = if (mac.isNotEmpty() && ip.isNotEmpty()) {
+                            NetworkConfigHelper.sendXpUdpSave(
+                                mac = mac,
+                                ip = ip,
+                                mask = mask,
+                                gateway = gateway,
+                                dhcp = dhcp,
+                                currentIp = currentIp,
+                            )
+                        } else {
+                            false
                         }
                         Handler(Looper.getMainLooper()).post {
                             result.success(sent)
