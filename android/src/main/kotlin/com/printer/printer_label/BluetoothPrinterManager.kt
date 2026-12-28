@@ -866,17 +866,49 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
         )
     }
 
+    private var locationDialogDismissedInSession: Boolean = false
+    private var activeLocationDialog: android.app.AlertDialog? = null
+
     internal fun isLocationServiceEnabled(): Boolean {
         val context = plugin.mContext ?: return false
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
-        return locationManager?.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) == true ||
-               locationManager?.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER) == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (locationManager?.isLocationEnabled == true) return true
+        }
+        if (locationManager?.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) == true ||
+            locationManager?.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER) == true
+        ) {
+            return true
+        }
+        // Máy POS để bàn chạy Android 6-8 (VD Sunmi T1-G) không có chip GPS thật
+        // nên `isProviderEnabled` có thể trả false dù Location trong Cài đặt đã bật.
+        val cr = context.contentResolver
+        @Suppress("DEPRECATION")
+        val mode = runCatching {
+            android.provider.Settings.Secure.getInt(
+                cr,
+                android.provider.Settings.Secure.LOCATION_MODE,
+                android.provider.Settings.Secure.LOCATION_MODE_OFF,
+            )
+        }.getOrDefault(android.provider.Settings.Secure.LOCATION_MODE_OFF)
+        if (mode != android.provider.Settings.Secure.LOCATION_MODE_OFF) return true
+
+        @Suppress("DEPRECATION")
+        val providers = runCatching {
+            android.provider.Settings.Secure.getString(
+                cr,
+                android.provider.Settings.Secure.LOCATION_PROVIDERS_ALLOWED,
+            )
+        }.getOrNull()
+        return !providers.isNullOrBlank()
     }
 
     private fun showLocationSettingsDialog() {
+        if (locationDialogDismissedInSession) return
         val currentActivity = plugin.activity ?: return
         currentActivity.runOnUiThread {
             try {
+                if (activeLocationDialog?.isShowing == true) return@runOnUiThread
                 val builder = android.app.AlertDialog.Builder(currentActivity)
                 builder.setTitle(R.string.printer_label_location_service_title)
                 builder.setMessage(R.string.printer_label_location_service_message)
@@ -886,9 +918,14 @@ class BluetoothPrinterManager(private val plugin: PrinterLabelPlugin) {
                     currentActivity.startActivity(intent)
                 }
                 builder.setNegativeButton(R.string.printer_label_permission_close) { dialog, _ ->
+                    locationDialogDismissedInSession = true
                     dialog.dismiss()
                 }
                 val dialog = builder.create()
+                dialog.setOnDismissListener {
+                    if (activeLocationDialog === dialog) activeLocationDialog = null
+                }
+                activeLocationDialog = dialog
                 dialog.show()
                 dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.setTextColor(android.graphics.Color.parseColor("#4F46E5"))
                 dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(android.graphics.Color.parseColor("#64748B"))
